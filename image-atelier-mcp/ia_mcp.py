@@ -50,7 +50,7 @@ async def dispatch(ia, name, args):
 
 
 def make_server(ia_port, live):
-    server = Server("image-atelier-mcp", version="0.2.0", instructions=INSTRUCTIONS)
+    server = Server("image-atelier-mcp", version="0.2.1", instructions=INSTRUCTIONS)
     base = f"http://127.0.0.1:{ia_port}/api/"
 
     @server.list_tools()

@@ -24,6 +24,8 @@
   header { justify-content:space-between; padding:12px 16px }
   strong { font-size:15px; font-weight:600 }
   #info, #message { font-size:12px; color:var(--sub) }
+  #retry, #compare { width:auto; height:auto; padding:6px 12px; border-radius:8px; margin:0 16px 12px; font-size:13px }
+  button:disabled { cursor:wait; opacity:.6 }
   #message { margin:0; padding:10px 16px; overflow-wrap:anywhere }
   summary { cursor:pointer; font-weight:500; padding:10px 16px; border-top:1px solid var(--edge) }
   #prompt { padding:0 16px 14px; white-space:pre-wrap; overflow-wrap:anywhere; max-height:195px; overflow:auto; font-size:13px }
@@ -41,7 +43,9 @@
       <button id="next" aria-label="次の画像">›</button>
     </nav>
   </header>
+  <button id="compare" hidden>合成前を見る</button>
   <p id="message" role="status">画像を読み込んでいます…</p>
+  <button id="retry" hidden>保存済み画像を再取得</button>
   <details hidden><summary>送信したプロンプト</summary><div id="prompt"></div></details>
 </main>
 <script>
@@ -49,7 +53,69 @@
   let items = [];
   let current = 0;
   let data = {};
-  let job;
+  const message = select("#message");
+  const retry = select("#retry");
+  const compare = select("#compare");
+  const picture = select("#picture");
+  let input = {};
+  let nextId = 2;
+  let pending;
+  let timer;
+  let hostReady = false;
+  const jobId = () => data.job_id || input.job_id;
+  function loading() {
+    clearTimeout(timer);
+    message.textContent = "画像を読み込んでいます…";
+    message.hidden = false;
+    retry.hidden = true;
+    timer = setTimeout(() => failed("画像の受信が完了しませんでした。"), 15000);
+  }
+  function failed(text) {
+    clearTimeout(timer);
+    pending = null;
+    compare.disabled = false;
+    message.hidden = false;
+    message.textContent = text + (jobId() ? " ジョブID " + jobId() : " IAの履歴で結果を確認できます。");
+    retry.hidden = !jobId();
+  }
+  function requestPreview(assetId, alternate = false) {
+    if (!jobId() || pending) return;
+    const id = nextId++;
+    const args = {job_id:jobId()};
+    if (assetId) args.asset_id = assetId;
+    pending = {id, alternate, index:current};
+    compare.disabled = true;
+    loading();
+    // 読み取り専用の結果取得だけを呼ぶ。再生成も原寸の要求も行わない。
+    if (hostReady) {
+      window.parent.postMessage({jsonrpc:"2.0", id, method:"tools/call",
+        params:{name:"ia_get_result", arguments:args}}, "*");
+    } else if (window.openai?.callTool) {
+      window.openai.callTool("ia_get_result", args).then(
+        result => received(id, result), () => received(id, null));
+    } else {
+      failed("ChatGPTとの接続を確認してください。");
+    }
+  }
+  function received(id, result) {
+    if (id !== pending?.id) return;
+    const request = pending;
+    pending = null;
+    compare.disabled = false;
+    if (!result || result.isError || result.structuredContent?.job_id !== jobId()) {
+      failed("保存済み画像を取得できませんでした。");
+      return;
+    }
+    if (request.alternate) {
+      const other = imagesFrom(result)[0];
+      if (!other) return failed("比較画像を取得できませんでした。");
+      items[request.index] = other;
+      current = request.index;
+      show(0);
+    } else {
+      render(result);
+    }
+  }
   function resize() {
     window.parent.postMessage({jsonrpc:"2.0", method:"ui/notifications/size-changed",
       params:{height:Math.ceil(select("main").getBoundingClientRect().height)}}, "*");
@@ -58,10 +124,12 @@
     if (!items.length) return;
     current = (current + offset + items.length) % items.length;
     const item = items[current];
-    const picture = select("#picture");
     picture.alt = "生成結果 " + (current + 1) + "枚目";
     picture.src = item.src;
-    const label = item.kind === "composite" ? "局所合成" : item.mime_type?.split("/")[1]?.toUpperCase();
+    const label = item.kind === "composite" ? "局所合成" :
+      item.alternate_id ? "合成前" : item.mime_type?.split("/")[1]?.toUpperCase();
+    compare.hidden = !item.alternate_id;
+    compare.textContent = item.kind === "composite" ? "合成前を見る" : "完成版に戻る";
     select("#size").textContent = [item.width + " × " + item.height, label].filter(Boolean).join(" · ");
     const settings = data.settings || {};
     const model = settings.model?.replace("gpt-image-", "GPT Image ").replace("-sunburst", " Sunburst").replace("-flare", " Flare");
@@ -71,32 +139,45 @@
     select("#counter").textContent = (current + 1) + " / " + items.length;
     select("nav").hidden = items.length < 2;
   }
-  function render(result) {
-    const value = result?.structuredContent;
-    if (!value && !result?.isError) return;
+  function imagesFrom(result) {
     const previews = result._meta?.previews || [];
     const images = (result.content || []).filter(c => c.type === "image");
-    const outputs = (value?.outputs || []).filter(o => o.returned);
-    const rows = outputs.map((o, i) => {
+    const outputs = (result.structuredContent?.outputs || []).filter(o => o.returned);
+    return outputs.map((o, i) => {
       const image = images[i];
       const src = previews.find(p => p.id === o.id)?.src ||
         (image && "data:" + image.mimeType + ";base64," + image.data);
       return {...o, src};
     }).filter(o => /^data:image\/(jpeg|webp|png);base64,/.test(o.src));
-    if (job && job === value?.job_id && items.length && !rows.length) return;
-    if (job !== value?.job_id) current = 0;
-    job = value?.job_id;
+  }
+  function render(result) {
+    const value = result?.structuredContent;
+    if (result?.isError) return failed(result.content?.[0]?.text || "結果を取得できませんでした。");
+    if (!value) return;
+    const rows = imagesFrom(result);
+    if (data.job_id === value.job_id && items.length && !rows.length) return;
+    if (data.job_id !== value.job_id) current = 0;
     items = rows;
-    data = value || {};
+    data = value;
     select("figure").hidden = select("header").hidden = !items.length;
     select("#prompt").textContent = data.settings?.prompt || "";
     select("details").hidden = !data.settings?.prompt;
-    const message = select("#message");
-    message.textContent = data.message || result.content?.[0]?.text || "画像を取得できませんでした。";
-    if (!items.length && data.status === "completed") message.textContent = "画像を表示できません。IAの履歴から確認できます。";
-    message.hidden = items.length > 0 && data.message === "完了";
+    if (!items.length) {
+      compare.hidden = true;
+      failed(data.status === "completed" ? "画像データを受信できませんでした。" : data.message || "結果を取得できませんでした。");
+      return;
+    }
     show(0);
   }
+  picture.onload = () => {
+    clearTimeout(timer);
+    message.textContent = data.message || "";
+    message.hidden = !data.message || data.message === "完了";
+    retry.hidden = true;
+  };
+  picture.onerror = () => failed("画像を表示できませんでした。");
+  retry.onclick = () => requestPreview(input.asset_id);
+  compare.onclick = () => requestPreview(items[current]?.alternate_id, true);
   select("#back").onclick = () => show(-1);
   select("#next").onclick = () => show(1);
   document.addEventListener("keydown", event => {
@@ -104,8 +185,12 @@
     if (event.key === "ArrowLeft") show(-1);
   });
   function fromHost() {
-    if (window.openai?.toolOutput) {
-      render({structuredContent:window.openai.toolOutput, _meta:window.openai.toolResponseMetadata});
+    const host = window.openai;
+    if (host?.toolInput) input = host.toolInput;
+    if (host?.toolOutput) {
+      const meta = host.toolResponseMetadata;
+      const call = meta?.mcp_tool_result || meta?.call_tool_result;
+      render({structuredContent:host.toolOutput, _meta:call?._meta || meta, content:call?.content});
     }
   }
   window.addEventListener("openai:set_globals", fromHost);
@@ -113,17 +198,23 @@
     if (event.source !== window.parent || event.data?.jsonrpc !== "2.0") return;
     const message = event.data;
     if (message.id === 1 && message.result) {
+      hostReady = true;
       window.parent.postMessage({jsonrpc:"2.0", method:"ui/notifications/initialized"}, "*");
       new ResizeObserver(resize).observe(select("main"));
     }
+    if (message.method === "ui/notifications/tool-input") input = message.params?.arguments || {};
+    if (pending && message.id === pending.id) received(message.id, message.result);
     if (message.method === "ui/notifications/tool-result") render(message.params);
+    if (message.method === "ui/notifications/tool-cancelled") failed("画像の取得が中断されました。");
     if (message.method === "ui/resource-teardown") {
+      clearTimeout(timer);
       window.parent.postMessage({jsonrpc:"2.0", id:message.id, result:{}}, "*");
     }
   });
+  loading();
   fromHost();
   window.parent.postMessage({jsonrpc:"2.0", id:1, method:"ui/initialize", params:{
-    protocolVersion:"2026-01-26", appInfo:{name:"image-atelier-preview", version:"0.1.0"}, appCapabilities:{}
+    protocolVersion:"2026-01-26", appInfo:{name:"image-atelier-preview", version:"0.2.1"}, appCapabilities:{}
   }}, "*");
 </script>
 </body>

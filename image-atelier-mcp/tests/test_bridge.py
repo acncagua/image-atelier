@@ -25,7 +25,7 @@ sys.path.insert(0, str(ROOT))
 from atelier import Atelier, AtelierError, check_file_url
 from build_plugin import build
 from ia_mcp import VALIDATORS, http_app, make_server
-from results import result
+from results import PREVIEW_BUDGET, result
 from toolspec import VIEW_TYPE, VIEW_URI
 
 IA = ROOT.parent / "image-atelier"
@@ -172,6 +172,16 @@ class Bridge(Backend):
             edit_done = await self.call("ia_get_status", job_id=edited["job_id"], wait_seconds=10)
             self.assertEqual([o["kind"] for o in edit_done["outputs"]], ["raw", "composite"])
             other_id = edit_done["outputs"][0]["id"]
+            final_id = edit_done["outputs"][1]["id"]
+            displayed = await client.call_tool("ia_get_result", {"job_id": edited["job_id"]})
+            self.assertEqual([v["id"] for v in displayed.meta["previews"]], [final_id])
+            self.assertEqual(len(displayed.content), 2)
+            before, after = displayed.structuredContent["outputs"]
+            self.assertNotIn("returned", before)
+            self.assertEqual(after["alternate_id"], other_id)
+            raw_view = await client.call_tool("ia_get_result", {"job_id": edited["job_id"], "asset_id": other_id})
+            self.assertEqual(raw_view.meta["previews"][0]["id"], other_id)
+            self.assertEqual(raw_view.structuredContent["outputs"][0]["alternate_id"], final_id)
             self.assertTrue((await client.call_tool("ia_get_result", {"job_id": job, "asset_id": other_id})).isError)
             regen = await self.call("ia_regenerate", source_job_id=job, width=2048, height=1152)
             cloned = (await self.http.get("jobs/" + regen["job_id"])).json()["params"]
@@ -179,6 +189,28 @@ class Bridge(Backend):
             self.assertEqual(cloned["prompt"], PROMPT)
             self.assertNotEqual(regen["job_id"], job)
             await self.call("ia_get_status", job_id=regen["job_id"], wait_seconds=10)
+
+    async def test_large_preview_budget_and_original(self):
+        await self.gate(True)
+        ia = Atelier(self.http, False)
+        buffer = io.BytesIO()
+        Image.effect_noise((1920, 1088), 100).convert("RGB").save(buffer, format="PNG")
+        image = await ia.api("assets", body={"data": base64.b64encode(buffer.getvalue()).decode("ascii")},
+                             token=self.http.headers["X-Atelier-Token"])
+        job = await ia.submit("ia_edit", {"prompt": "一部の修正", "target_id": image["id"], "n": 2,
+                             "composite": True, "strokes": [{"width": 32, "points": [[55, 50]]}]})
+        self.assertEqual((await ia.status(job["job_id"], 20))["status"], "completed")
+        response = await result(ia, job["job_id"])
+        previews = [item for item in response.structuredContent["outputs"] if item.get("returned")]
+        self.assertEqual([item["kind"] for item in previews], ["composite", "composite"])
+        self.assertLessEqual(sum(len(base64.b64decode(c.data)) for c in response.content[1:]), PREVIEW_BUDGET)
+        for item in previews:
+            self.assertEqual((item["width"], item["height"]), (1920, 1088))
+            self.assertEqual((await result(ia, job["job_id"], asset_id=item["alternate_id"])).meta["previews"][0]["id"],
+                             item["alternate_id"])
+        ident = previews[0]["id"]
+        raw = await result(ia, job["job_id"], asset_id=ident, original=True)
+        self.assertEqual(base64.b64decode(raw.content[1].data), await ia.api(f"assets/{ident}/original", binary=True))
 
     async def test_attachments_and_replay(self):
         await self.gate(True)
