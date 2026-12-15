@@ -2,6 +2,12 @@
 
 ChatGPT で会話した内容をもとに、Windows 上の Image Atelier（IA）から GPT Image API を呼び出します。生成・編集・再生成は IA のジョブとして記録され、既存の保存先、利用額集計、予算設定が適用されます。対象は個人用の静止画ワークフローです。
 
+## 登録後に実APIで使う
+
+IAを別途起動し、実API送信を有効にしてから [start-live.bat](start-live.bat) をダブルクリックします。既にモックが動いている場合は、先にMCPの端末で Ctrl+C を押してください。
+
+このバッチはMCPと接続用トンネルを起動します。トンネルIDは `dist\image-atelier-mcp-chatgpt.zip` から読み取ります。認証情報の環境変数が未設定の場合は、登録時のBearerトークン、トンネル用ランタイムAPIキーの順に入力します。接続中は端末を開いておきます。
+
 ## この PC で ChatGPT に接続する
 
 作業先は `D:\Dev\CODEX IMAGE UI\image-atelier-mcp` です。初回はモックで接続を確認できます。
@@ -15,7 +21,7 @@ ChatGPT で会話した内容をもとに、Windows 上の Image Atelier（IA）
 
 ```powershell
 Set-Location -LiteralPath 'D:\Dev\CODEX IMAGE UI\image-atelier-mcp'
-.\start-chatgpt.cmd --live
+.\start-live.bat
 ```
 
 接続用の環境変数は順に `CONTROL_PLANE_TUNNEL_ID`、`IA_MCP_TOKEN`、`CONTROL_PLANE_API_KEY` です。値を設定してある場合は対話入力を省略できます。ZIP に含まれるのはプラグイン定義、トンネル ID と認証方式を含む接続設定、Skill の3ファイルです。トンネル ID や Skill を変えたら ZIP を再登録してください。

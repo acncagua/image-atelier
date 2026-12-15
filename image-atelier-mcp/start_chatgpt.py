@@ -3,20 +3,38 @@
 import argparse
 import asyncio
 from getpass import getpass
+import json
 import os
 from pathlib import Path
 import shutil
+import socket
 import subprocess
+from zipfile import BadZipFile, ZipFile
 
 import httpx
 import uvicorn
 
 from atelier import Atelier, AtelierError
-from build_plugin import build
+from build_plugin import build, remote_server
 from ia_mcp import ROOT, http_app, make_server
 
 PORT = 18796
 IA_PORT = 18791
+
+
+def previous_tunnel_id():
+    archive = ROOT / "dist/image-atelier-mcp-chatgpt.zip"
+    if not archive.is_file():
+        return None
+    try:
+        with ZipFile(archive) as package:
+            config = json.loads(package.read("mcp.json"))
+        server = config["mcpServers"]["image-atelier"]
+        tunnel_id = server["extensions"]["com.openai"]["tunnelId"]
+        remote_server(tunnel_id=tunnel_id)
+        return tunnel_id
+    except (BadZipFile, KeyError, TypeError, ValueError) as exc:
+        raise ValueError("既存ZIPのトンネルIDを確認できません。start-chatgpt.cmd で接続を再設定してください。") from exc
 
 
 def credential(name, label):
@@ -56,17 +74,28 @@ async def serve(app, executable, tunnel_id, runtime_key):
         await task
 
 
-async def start(live):
+async def start(live, reuse_plugin=False):
+    with socket.socket() as probe:
+        probe.settimeout(1)
+        if probe.connect_ex(("127.0.0.1", PORT)) == 0:
+            raise RuntimeError(
+                f"ポート{PORT}は使用中です。既存のMCPを切り替えるには、"
+                "MCPの端末で Ctrl+C を押してからもう一度起動してください。IAは起動したままで構いません。"
+            )
     async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{IA_PORT}/api/", trust_env=False) as http:
         caps = await Atelier(http, live).capabilities()
         if not caps["ready"]:
             raise AtelierError("IAのワーカー状態を確認してください。実行モードではAPI設定と実API送信の有効化も必要です。")
     print("実APIで生成します（有料）。" if live else "モックで起動します。実APIを使うときは --live を指定してください。")
-    tunnel_id = os.environ.get("CONTROL_PLANE_TUNNEL_ID") or input("Secure MCP Tunnel ID > ").strip()
-    if not tunnel_id:
-        raise ValueError("接続するトンネルIDを指定してください。")
-    archive = build(tunnel_id=tunnel_id)
-    print("ChatGPTに登録するZIP", archive)
+    tunnel_id = previous_tunnel_id() if reuse_plugin else None
+    if tunnel_id:
+        print("ChatGPT用ZIPのトンネルIDを再利用します。")
+    else:
+        tunnel_id = os.environ.get("CONTROL_PLANE_TUNNEL_ID") or input("Secure MCP Tunnel ID > ").strip()
+        if not tunnel_id:
+            raise ValueError("接続するトンネルIDを指定してください。")
+        archive = build(tunnel_id=tunnel_id)
+        print("ChatGPTに登録するZIP", archive)
     binary = ROOT / "bin/tunnel-client.exe"
     if not binary.is_file():
         found = shutil.which("tunnel-client")
@@ -86,8 +115,10 @@ async def start(live):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--live", action="store_true", help="IAの実APIで生成する（有料）")
+    parser.add_argument("--reuse-plugin", action="store_true", help="既存のChatGPT用ZIPからトンネルIDを読む")
+    args = parser.parse_args()
     try:
-        asyncio.run(start(parser.parse_args().live))
+        asyncio.run(start(args.live, args.reuse_plugin))
     except KeyboardInterrupt:
         pass
     except httpx.HTTPError:

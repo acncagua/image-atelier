@@ -6,4 +6,7 @@ if not exist ".venv\Scripts\python.exe" (
   if errorlevel 1 exit /b 1
 )
 .venv\Scripts\python.exe -X utf8 start_chatgpt.py %*
-if errorlevel 1 pause
+if errorlevel 1 (
+  pause
+  exit /b 1
+)
