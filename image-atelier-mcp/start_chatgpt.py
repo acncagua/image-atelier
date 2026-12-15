@@ -16,6 +16,7 @@ import uvicorn
 from atelier import Atelier, AtelierError
 from build_plugin import build, remote_server
 from ia_mcp import ROOT, http_app, make_server
+from personal_tunnel import client_environment, personal_id
 from tunnel_credentials import credentials
 
 PORT = 18796
@@ -37,7 +38,7 @@ def previous_tunnel_id():
         raise ValueError("既存ZIPのトンネルIDを確認できません。start-chatgpt.cmd で接続を再設定してください。") from exc
 
 
-async def serve(app, executable, tunnel_id, runtime_key):
+async def serve(app, executable, env):
     config = uvicorn.Config(app, host="127.0.0.1", port=PORT, access_log=False, proxy_headers=False)
     server = uvicorn.Server(config)
     task = asyncio.create_task(server.serve())
@@ -48,11 +49,6 @@ async def serve(app, executable, tunnel_id, runtime_key):
                 await task
                 raise RuntimeError("MCPを起動できません。")
             await asyncio.sleep(.1)
-        env = {k: v for k, v in os.environ.items()
-               if k not in ("OPENAI_API_KEY", "OPENAI_ADMIN_KEY", "IA_MCP_TOKEN")}
-        env.update(CONTROL_PLANE_TUNNEL_ID=tunnel_id, CONTROL_PLANE_API_KEY=runtime_key,
-                   HEALTH_LISTEN_ADDR="127.0.0.1:0", MCP_OAUTH_DISCOVERY="disabled",
-                   MCP_SERVER_URL=f"http://127.0.0.1:{PORT}/mcp")
         client = subprocess.Popen([str(executable), "run"], env=env)
         while not task.done():
             if client.poll() is not None:
@@ -68,6 +64,16 @@ async def serve(app, executable, tunnel_id, runtime_key):
         await task
 
 
+def tunnel_executable():
+    binary = ROOT / "bin/tunnel-client.exe"
+    if binary.is_file():
+        return binary
+    found = shutil.which("tunnel-client")
+    if not found:
+        raise RuntimeError("公式のtunnel-client.exeを bin に置くか、PATHに追加してください。")
+    return Path(found)
+
+
 async def start(live, reuse_plugin=False):
     with socket.socket() as probe:
         probe.settimeout(1)
@@ -81,38 +87,45 @@ async def start(live, reuse_plugin=False):
         if not caps["ready"]:
             raise AtelierError("IAのワーカー状態を確認してください。実行モードではAPI設定と実API送信の有効化も必要です。")
     print("実APIで生成します（有料）。" if live else "モックで起動します。実APIを使うときは --live を指定してください。")
-    tunnel_id = previous_tunnel_id() if reuse_plugin else None
+    tunnel_id = personal_id()
+    if not tunnel_id and reuse_plugin:
+        tunnel_id = previous_tunnel_id()
     if tunnel_id:
-        print("ChatGPT用ZIPのトンネルIDを再利用します。")
+        print("登録済みのトンネルIDを再利用します。")
     else:
         tunnel_id = os.environ.get("CONTROL_PLANE_TUNNEL_ID") or input("Secure MCP Tunnel ID > ").strip()
         if not tunnel_id:
             raise ValueError("接続するトンネルIDを指定してください。")
         archive = build(tunnel_id=tunnel_id)
-        print("ChatGPTに登録するZIP", archive)
-    binary = ROOT / "bin/tunnel-client.exe"
-    if not binary.is_file():
-        found = shutil.which("tunnel-client")
-        if not found:
-            raise RuntimeError("公式のtunnel-client.exeを bin に置くか、PATHに追加してください。")
-        binary = Path(found)
+        print("トンネル設定の保存先", archive)
+    binary = tunnel_executable()
     token, runtime_key = credentials(tunnel_id)
     app = http_app(make_server(IA_PORT, live), PORT, token)
-    await serve(app, binary, tunnel_id, runtime_key)
+    env = client_environment(binary, tunnel_id, runtime_key, token, PORT)
+    await serve(app, binary, env)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--live", action="store_true", help="IAの実APIで生成する（有料）")
-    parser.add_argument("--reuse-plugin", action="store_true", help="既存のChatGPT用ZIPからトンネルIDを読む")
-    parser.add_argument("--set-credentials", action="store_true", help="登録済みトンネルの認証情報を保存・更新する")
+    parser.add_argument("--reuse-plugin", action="store_true", help="個人設定がなければ旧ZIPのトンネルIDを使う")
+    action = parser.add_mutually_exclusive_group()
+    action.add_argument("--set-credentials", action="store_true", help="登録済みトンネルの認証情報を保存・更新する")
+    action.add_argument("--bind-personal-tunnel", action="store_true",
+                        help="個人専用と確認したトンネルの利用者にIAへの接続を許可する")
     args = parser.parse_args()
     try:
-        if args.set_credentials:
-            tunnel_id = previous_tunnel_id()
+        if args.set_credentials or args.bind_personal_tunnel:
+            if args.bind_personal_tunnel and os.environ.get("CONTROL_PLANE_TUNNEL_ID"):
+                tunnel_id = os.environ["CONTROL_PLANE_TUNNEL_ID"]
+                remote_server(tunnel_id=tunnel_id)
+            else:
+                tunnel_id = personal_id() or previous_tunnel_id()
             if not tunnel_id:
                 raise ValueError("先に start-live.bat でトンネルIDを設定してください。")
-            credentials(tunnel_id, replace=True)
+            token, runtime_key = credentials(tunnel_id, replace=args.set_credentials)
+            if args.bind_personal_tunnel:
+                client_environment(tunnel_executable(), tunnel_id, runtime_key, token, PORT, bind=True)
         else:
             asyncio.run(start(args.live, args.reuse_plugin))
     except KeyboardInterrupt:

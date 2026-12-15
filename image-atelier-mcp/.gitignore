@@ -4,3 +4,4 @@
 dist/
 bin/
 .env
+personal-tunnel.local.json

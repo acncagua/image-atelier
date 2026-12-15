@@ -30,29 +30,43 @@ def remote_server(tunnel_id=None, url=None):
     return server
 
 
-def build(*, tunnel_id=None, url=None, output_dir=ROOT / "dist"):
-    local = tunnel_id is None and url is None
+def build(*, tunnel_id=None, url=None, app_id=None, output_dir=ROOT / "dist"):
+    if sum(x is not None for x in (tunnel_id, url, app_id)) > 1:
+        raise ValueError("接続先は1つだけ指定してください。")
     manifest = json.loads((ROOT / "plugin.json").read_text(encoding="utf-8"))
-    mcp = json.loads((ROOT / "mcp.json").read_text(encoding="utf-8"))
-    if not local:
-        mcp["mcpServers"]["image-atelier"] = remote_server(tunnel_id, url)
+    files = [SKILL]
+    if app_id is not None:
+        if not re.fullmatch(r"(?:asdk_app_|connector_|templated_apps_)[a-zA-Z0-9][a-zA-Z0-9_-]*", app_id):
+            raise ValueError("登録したアプリのIDを指定してください。")
+        kind = "web"
+        manifest["extensions"]["com.openai"]["apps"] = "./.app.json"
+        connection_file = ".app.json"
+        connection = {"apps": {"image-atelier": {"id": app_id, "required": True}}}
+    else:
+        connection_file = "mcp.json"
+        connection = json.loads((ROOT / connection_file).read_text(encoding="utf-8"))
+        if tunnel_id is not None or url is not None:
+            kind = "chatgpt"
+            connection["mcpServers"]["image-atelier"] = remote_server(tunnel_id, url)
+        else:
+            kind = "local"
+            files.extend(LOCAL_FILES)
     name = manifest["name"]
     output_dir.mkdir(parents=True, exist_ok=True)
-    kind = "local" if local else "chatgpt"
     output = output_dir / f"{name}-{kind}.zip"
-    files = ("plugin.json", SKILL, *LOCAL_FILES) if local else ("plugin.json", SKILL)
     with ZipFile(output, "w", compression=ZIP_DEFLATED) as archive:
         for filename in files:
             archive.write(ROOT / filename, filename)
-        archive.writestr("mcp.json", json.dumps(mcp, ensure_ascii=False, indent=2))
+        archive.writestr("plugin.json", json.dumps(manifest, ensure_ascii=False, indent=2))
+        archive.writestr(connection_file, json.dumps(connection, ensure_ascii=False, indent=2))
     with ZipFile(output) as archive:
-        if set(archive.namelist()) != {*files, "mcp.json"} or archive.testzip():
+        if set(archive.namelist()) != {*files, "plugin.json", connection_file} or archive.testzip():
             raise ValueError("プラグインZIPの内容を確認してください。")
         front = archive.read(SKILL).decode("utf-8").split("---", 2)[1]
         skill = yaml.safe_load(front)
         if skill["name"] != "ia-prompt" or not skill["description"]:
             raise ValueError("Skillの名前または説明が不正です。")
-        if json.loads(archive.read("mcp.json")) != mcp or json.loads(archive.read("plugin.json")) != manifest:
+        if json.loads(archive.read(connection_file)) != connection or json.loads(archive.read("plugin.json")) != manifest:
             raise ValueError("プラグインの設定が一致しません。")
     return output
 
@@ -63,8 +77,9 @@ if __name__ == "__main__":
     target.add_argument("--local", action="store_true", help="ローカルstdioホスト用")
     target.add_argument("--tunnel-id", help="ChatGPTに関連付けたSecure MCP TunnelのID")
     target.add_argument("--url", help="認証付きHTTPSのMCPエンドポイント")
+    target.add_argument("--app-id", help="ChatGPTで接続済みのカスタムMCPアプリのID")
     args = parser.parse_args()
     try:
-        print(build(tunnel_id=args.tunnel_id, url=args.url))
+        print(build(tunnel_id=args.tunnel_id, url=args.url, app_id=args.app_id))
     except ValueError as exc:
         parser.error(str(exc))

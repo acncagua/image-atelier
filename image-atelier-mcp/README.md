@@ -4,35 +4,46 @@ ChatGPT で会話した内容をもとに、Windows 上の Image Atelier（IA）
 
 ## 登録後に実APIで使う
 
-IAを別途起動し、実API送信を有効にしてから [start-live.bat](start-live.bat) をダブルクリックします。既にモックが動いている場合は、先にMCPの端末で Ctrl+C を押してください。
+1. IAを別途起動し、実API送信を有効にします。
+2. [start-live.bat](start-live.bat) をダブルクリックします。MCPと接続用トンネルが起動します。接続中は端末を開いておきます。終了するときはその端末で Ctrl+C を押します。
+3. ChatGPTの新しい会話で `@Image Atelier` を選びます。接続だけを試す場合は「ia_get_capabilities で provider と ready だけ確認して」と依頼します。`openai` と `true` なら実APIを使う準備ができています。生成・編集・再生成にはAPI料金が発生します。
 
-このバッチはMCPと接続用トンネルを起動します。トンネルIDは `dist\image-atelier-mcp-chatgpt.zip` から読み取ります。接続中は端末を開いておきます。
+**Image Atelier** は画像の指示文を組み立てるSkillと接続先をまとめたプラグインです。**Image Atelier Web** はその接続先で、7ツールとプレビューを提供します。履歴からの取得にはジョブIDを使います。
+
+v0.2.0では、Web版から接続済みアプリを参照します。旧版で作った `dist\image-atelier-mcp-chatgpt.zip` はトンネルIDの移行に使えます。個人用の登録が完了すると、起動時には `personal-tunnel.local.json` に記録されたIDと現在の関連付けを照合します。
 
 ### 初回の保存とキーの更新
 
-初回はChatGPTのプラグインに登録したBearerトークン本体（先頭の `Bearer ` は省略）、トンネル用ランタイムAPIキーの順に入力し、それぞれ Enter を押します。入力中は文字が表示されません。両方の入力が終わると、Windows資格情報マネージャーにトンネルごとにまとめて保存します。同じPC・同じWindowsユーザーでの次回起動は `start-live.bat` のダブルクリックだけです。
+初回はローカルMCP用のBearerトークン本体（先頭の `Bearer ` は省略）、トンネル用ランタイムAPIキーの順に入力し、それぞれ Enter を押します。入力中は文字が表示されません。両方の入力が終わると、Windows資格情報マネージャーにトンネルごとにまとめて保存します。同じPC・同じWindowsユーザーでの次回起動は `start-live.bat` のダブルクリックだけです。
 
-事前に登録するときやキーを更新するときは [set-credentials.bat](set-credentials.bat) をダブルクリックします。既存のトンネル用ZIPがあればIAとMCPの起動状態にかかわらず登録できます。新しい値はMCPの次回起動から使われます。Bearerトークンを変更した場合はChatGPT側の接続にも同じ値を設定してください。
+キーを更新するときは [set-credentials.bat](set-credentials.bat) をダブルクリックします。新しい値はMCPの次回起動から使われます。Web用の接続ではPC側のトンネルクライアントがローカルMCPにBearerトークンを渡します。
 
 保存先は「資格情報マネージャー」→「Windows 資格情報」→「汎用資格情報」の `ImageAtelierMCP/<トンネルID>` です。保存を解除するには対象の項目を削除します。次回起動時に再入力を求められます。
 
-## この PC で ChatGPT に接続する
+## Web版の初回登録・再構築
 
-作業先は `D:\Dev\CODEX IMAGE UI\image-atelier-mcp` です。初回はモックで接続を確認できます。
+作業先は `D:\Dev\CODEX IMAGE UI\image-atelier-mcp` です。以下は初回登録と別のPCで再構築するときの手順です。登録済みのPCでは上の起動手順を使います。
 
-1. [OpenAI Platform の Tunnels](https://platform.openai.com/settings/organization/tunnels) で、使う ChatGPT ワークスペースに関連付けた Secure MCP Tunnel を選ぶか作成します。トンネル ID と、実行用の Tunnels Read + Use 権限を持つランタイム API キーを用意します。作成には Tunnels Read + Manage 権限が必要です。
-2. プラグインの接続用に、パスワード管理アプリ等でランダムな英数字を32文字以上生成し保管します。この値が Bearer トークンです。画像生成の API キーは IA 側で管理します。認証情報はそれぞれ専用の入力欄に入れます。
-3. [IA の起動コマンド](../image-atelier/start.cmd) で IA を起動し、[start-chatgpt.cmd](start-chatgpt.cmd) を開きます。トンネル ID を入力し、初回は上の手順で認証情報を保存します。IA と MCP の端末は使用中開いておきます。
-4. [ChatGPT のプラグイン](https://chatgpt.com/plugins) で、作成された `dist\image-atelier-mcp-chatgpt.zip` を個人用にアップロードし、インストールします。接続時の API キー欄には手順2のトークン本体を入力します。プラグインのアップロードやカスタム MCP の接続には、対象アカウントの権限が必要です。
-5. 新しい Chat で `@Image Atelier` を選び「モックで1024×1024を2枚生成して、結果を見せて」と依頼します。IA のテストパターンと画像切替ボタンが表示されます。モックも IA の通常の履歴と保存先を使います。
-6. 実際に生成するときは MCP の端末を Ctrl+C で止め、IA の設定で実 API 送信を有効にし、以下を実行します。実 API の生成・編集・再生成には API 料金が発生します。
+1. [OpenAI Platform の Tunnels](https://platform.openai.com/settings/organization/tunnels) で本人専用のトンネルを選択します。Tunnels Read + Use 権限を持つランタイム API キーと、ローカルMCP用のランダムな英数字32文字以上のトークンを用意します。画像生成用のAPIキーはIA側で管理します。
+2. **トンネルの利用者は画像の取得や有料の生成を実行できます。** 関連付けた組織・ワークスペースでトンネルを使える人が本人だけであることを確認し、次のコマンドを実行します。関連付けのIDが変わると次の起動時に停止します。組織内のメンバー変更はIDの照合では検知できないため、共有へ変更する前にこのMCPを停止してください。
 
 ```powershell
 Set-Location -LiteralPath 'D:\Dev\CODEX IMAGE UI\image-atelier-mcp'
-.\start-live.bat
+$env:CONTROL_PLANE_TUNNEL_ID = Read-Host '個人用のトンネルID'
+.\start-chatgpt.cmd --bind-personal-tunnel
+.\start-chatgpt.cmd
 ```
 
-初回のトンネル ID は環境変数 `CONTROL_PLANE_TUNNEL_ID` でも指定できます。通常起動では `IA_MCP_TOKEN`、`CONTROL_PLANE_API_KEY` の各環境変数が設定されている場合、それぞれの値を保存済みの値より優先します。ZIP に含まれるのはプラグイン定義、トンネル ID と認証方式を含む接続設定、Skill の3ファイルです。トンネル ID や Skill を変えたら ZIP を再登録してください。
+3. [ChatGPT のプラグイン](https://chatgpt.com/plugins) で「追加」→「カスタム MCP サーバーを追加」を開きます。名前を「Image Atelier Web」に設定し、接続タイプで「トンネル」を選択して同じIDを入力します。認証は「認証なし」を選び、個人用に作成して接続します。これは上記の専用トンネルを通してローカル認証を行う場合の設定です。
+4. 登録したアプリの詳細URLが `/plugins/plugin_asdk_app_…` の形式なら、`plugin_` を除いた `asdk_app_…` がアプリIDです。次のコマンドでSkillと接続済みアプリを関連付けた `dist\image-atelier-mcp-web.zip` を作り、個人用プラグインとして登録します。既存の接続とSkillが使える場合、この操作は不要です。
+
+```powershell
+.\.venv\Scripts\python.exe build_plugin.py --app-id (Read-Host '接続済みアプリのID')
+```
+
+5. 新しい会話で `@Image Atelier` を選び、モックで動作を確認します。実APIに切り替えるには、モックの端末で Ctrl+C を押し、IAの実API送信を有効にして `start-live.bat` を起動します。
+
+通常起動では環境変数 `IA_MCP_TOKEN`、`CONTROL_PLANE_API_KEY` が設定されている場合、それぞれの値をWindowsの保存済みの値より優先します。
 
 [Secure MCP Tunnel の公式手順](https://developers.openai.com/api/docs/guides/secure-mcp-tunnels) · [プラグインの構成と認証](https://developers.openai.com/plugins/build/plugins) · [添付ファイルの仕様](https://developers.openai.com/plugins/reference)
 
@@ -69,9 +80,9 @@ Set-Location -LiteralPath 'D:\Dev\CODEX IMAGE UI\image-atelier-mcp'
 
 - Windows で [IA](../image-atelier/README.md)、Python 3.12、uv を用意し、`setup.cmd` を実行します。MCP の依存関係はこのフォルダー専用の `.venv` に入ります。
 - トンネルを使う場合は [OpenAI 公式配布元](https://github.com/openai/tunnel-client/releases/latest) から Windows 版を取得し、`bin\tunnel-client.exe` に配置するか PATH に追加します。
-- ローカル実行対応ホストには `dist\image-atelier-mcp-local.zip` を使えます。こちらは stdio で IA の実 API に接続します。Web の ChatGPT にはトンネル用 ZIP を使用します。
+- ローカル実行対応ホストには `dist\image-atelier-mcp-local.zip` を使えます。こちらは stdio で IA の実 API に接続します。Web版のSkill付きプラグインは接続済みアプリのIDを参照します。
 - 認証付き HTTPS の転送先がある場合は `IA_MCP_TOKEN` を設定し、`.\.venv\Scripts\python.exe ia_mcp.py --http --live` で起動します。`127.0.0.1:18796/mcp` へ転送し、Host はローカルの宛先に合わせ、Authorization ヘッダーを引き継ぎます。`build_plugin.py --url` に実際の HTTPS エンドポイントを指定すると、この接続用の ZIP を作れます。接続を許可した相手は同じIAの予算と画像にアクセスできるため、個人利用向けです。
-- 実装の更新後はセットアップとZIP作成をやり直してください。本体側は `127.0.0.1:18791` を使います。IA の設定APIやディレクトリを外部へ公開する必要はありません。
+- サーバーを更新したらMCPを再起動します。ツール定義の変更時はChatGPTの「Image Atelier Web」の設定から「ツールを更新」を実行します。IA 本体側は `127.0.0.1:18791` を使います。
 
 ## 開発用の確認
 

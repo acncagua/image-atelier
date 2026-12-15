@@ -248,6 +248,16 @@ class InputTests(unittest.TestCase):
                 options = server["extensions"]["com.openai"]
                 self.assertEqual(options["tunnelId"], tunnel_id)
                 self.assertEqual(options["auth"], {"type": "api_key", "headerScheme": "bearer"})
+            with ZipFile(build(app_id="asdk_app_test", output_dir=directory)) as archive:
+                self.assertEqual(set(archive.namelist()), {".app.json", "plugin.json", "skills/ia-prompt/SKILL.md"})
+                app = json.loads(archive.read(".app.json"))["apps"]["image-atelier"]
+                self.assertEqual(app, {"id": "asdk_app_test", "required": True})
+                manifest = json.loads(archive.read("plugin.json"))
+                self.assertEqual(manifest["extensions"]["com.openai"]["apps"], "./.app.json")
+            with self.assertRaises(ValueError):
+                build(app_id="plugin_asdk_app_test", output_dir=directory)
+            with self.assertRaises(ValueError):
+                build(app_id="asdk_app_test", tunnel_id=tunnel_id, output_dir=directory)
             with self.assertRaises(ValueError):
                 build(url="https://token@example.com/mcp", output_dir=directory)
             with self.assertRaises(ValueError):
