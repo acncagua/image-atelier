@@ -24,7 +24,7 @@ from starlette.routing import Route
 
 from atelier import Atelier, AtelierError
 from results import result
-from toolspec import INSTRUCTIONS, TOOLS, VIEW_TYPE, VIEW_URI
+from toolspec import INSTRUCTIONS, LEGACY_VIEW_URI, TOOLS, VIEW_TYPE, VIEW_URI
 
 ROOT = Path(__file__).resolve().parent
 UI_META = {"ui": {"prefersBorder": True, "csp": {"connectDomains": [], "resourceDomains": []}}}
@@ -35,13 +35,13 @@ def failure(text):
     return types.CallToolResult(isError=True, content=[types.TextContent(type="text", text=text)])
 
 
-async def dispatch(ia, name, args):
+async def dispatch(ia, name, args, *, web=False):
     if name == "ia_get_capabilities":
         return await ia.capabilities()
     if name == "ia_get_status":
         return await ia.status(**args)
     if name == "ia_get_result":
-        return await result(ia, **args)
+        return await result(ia, web=web, **args)
     if name == "ia_cancel":
         return await ia.cancel(**args)
     if name in ("ia_generate", "ia_edit", "ia_regenerate"):
@@ -49,8 +49,8 @@ async def dispatch(ia, name, args):
     raise AtelierError("未対応のツールです。")
 
 
-def make_server(ia_port, live):
-    server = Server("image-atelier-mcp", version="0.2.1", instructions=INSTRUCTIONS)
+def make_server(ia_port, live, *, web=False):
+    server = Server("image-atelier-mcp", version="0.2.2", instructions=INSTRUCTIONS)
     base = f"http://127.0.0.1:{ia_port}/api/"
 
     @server.list_tools()
@@ -63,7 +63,7 @@ def make_server(ia_port, live):
 
     @server.read_resource()
     async def read_resource(uri):
-        if str(uri) != VIEW_URI:
+        if str(uri) not in (VIEW_URI, LEGACY_VIEW_URI):
             raise ValueError("未登録のリソースです。")
         html = (ROOT / "preview.html").read_text(encoding="utf-8")
         return [ReadResourceContents(html, VIEW_TYPE, UI_META)]
@@ -80,9 +80,11 @@ def make_server(ia_port, live):
             return failure(f"{location} の指定を確認してください（{error.validator}）。")
         try:
             async with httpx.AsyncClient(base_url=base, trust_env=False, timeout=30) as client:
-                data = await dispatch(Atelier(client, live), name, arguments)
+                data = await dispatch(Atelier(client, live), name, arguments, web=web)
             if isinstance(data, types.CallToolResult):
                 return data
+            if web and data.get("outputs"):
+                data["outputs"].sort(key=lambda output: output["kind"] != "composite")
             return types.CallToolResult(
                 structuredContent=data,
                 content=[types.TextContent(type="text", text=json.dumps(data, ensure_ascii=False))],

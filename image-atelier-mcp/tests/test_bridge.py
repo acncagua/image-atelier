@@ -2,6 +2,7 @@
 
 import asyncio
 import base64
+import hashlib
 import io
 import json
 import os
@@ -25,7 +26,7 @@ sys.path.insert(0, str(ROOT))
 from atelier import Atelier, AtelierError, check_file_url
 from build_plugin import build
 from ia_mcp import VALIDATORS, http_app, make_server
-from results import PREVIEW_BUDGET, result
+from results import PART_BYTES, PREVIEW_BUDGET, result
 from toolspec import VIEW_TYPE, VIEW_URI
 
 IA = ROOT.parent / "image-atelier"
@@ -211,6 +212,28 @@ class Bridge(Backend):
         ident = previews[0]["id"]
         raw = await result(ia, job["job_id"], asset_id=ident, original=True)
         self.assertEqual(base64.b64decode(raw.content[1].data), await ia.api(f"assets/{ident}/original", binary=True))
+        # 原寸を要求する既存のチャットでも、初回の応答に巨大な添付を作らない。
+        view = await result(ia, job["job_id"], asset_id=ident, original=True, web=True)
+        self.assertEqual([item.type for item in view.content], ["text"])
+        self.assertEqual(view.structuredContent["outputs"][0]["kind"], "composite")
+        self.assertEqual(view.structuredContent["display_ids"], [ident])
+        self.assertLess(len(view.model_dump_json().encode()), 200_000)
+        total = view.structuredContent["outputs"][0]["original_bytes"]
+        self.assertGreater(total, PART_BYTES)
+        assembled = bytearray()
+        for index in range((total + PART_BYTES - 1) // PART_BYTES):
+            response = await result(ia, job["job_id"], asset_id=ident, image_part=index, web=True)
+            self.assertEqual(response.structuredContent["index"], index)
+            self.assertEqual(response.structuredContent["total"], total)
+            self.assertEqual(response.structuredContent["asset_id"], ident)
+            self.assertNotIn("imagePart", response.structuredContent)
+            assembled.extend(base64.b64decode(response.meta["imagePart"], validate=True))
+        self.assertEqual(assembled, base64.b64decode(raw.content[1].data))
+        self.assertEqual(response.meta["sha256"], hashlib.sha256(assembled).hexdigest())
+        with self.assertRaises(AtelierError):
+            await result(ia, job["job_id"], asset_id=image["id"], image_part=0, web=True)
+        with self.assertRaises(AtelierError):
+            await result(ia, job["job_id"], asset_id=ident, image_part=index + 1, web=True)
 
     async def test_attachments_and_replay(self):
         await self.gate(True)
@@ -246,7 +269,7 @@ class Bridge(Backend):
 
     async def test_http(self):
         token = secrets.token_urlsafe(32)
-        app = http_app(make_server(self.port, False), 18796, token)
+        app = http_app(make_server(self.port, False, web=True), 18796, token)
         url = "http://127.0.0.1:18796/mcp"
         async with app.router.lifespan_context(app), httpx.AsyncClient(transport=httpx.ASGITransport(app=app)) as http:
             self.assertEqual((await ready(http, url)).status_code, 401)
@@ -263,6 +286,13 @@ class Bridge(Backend):
                 output = await client.call_tool("ia_get_result", {"job_id": job["job_id"]})
                 self.assertEqual(output.structuredContent["status"], "completed")
                 self.assertEqual(len(output.meta["previews"]), 1)
+                self.assertEqual([item.type for item in output.content], ["text"])
+                inspect = await client.call_tool("ia_get_result", {"job_id": job["job_id"], "inspect_image": True})
+                self.assertEqual(inspect.content[1].type, "image")
+                part = await client.call_tool("ia_get_result", {
+                    "job_id": job["job_id"], "asset_id": output.structuredContent["display_ids"][0], "image_part": 0})
+                self.assertFalse(part.isError)
+                self.assertTrue(part.meta["imagePart"])
 
 
 class InputTests(unittest.TestCase):

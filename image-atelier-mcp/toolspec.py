@@ -2,14 +2,16 @@
 
 from mcp import types
 
-VIEW_URI = "ui://image-atelier/preview-v1.html"
+VIEW_URI = "ui://image-atelier/preview-v2.html"
+LEGACY_VIEW_URI = "ui://image-atelier/preview-v1.html"
 VIEW_TYPE = "text/html;profile=mcp-app"
 INSTRUCTIONS = (
     "Image Atelier（IA）の画像生成・編集専用。会話の確定事項と画像ごとの役割を含む最終指示文を"
     "prompt にまとめる。ia_get_capabilities で接続先と寸法を確認。新規は ia_generate、元絵を修正する"
     "場合は ia_edit、同じ入力で再生成する場合は ia_regenerate。各実行は別の request_id を使い、"
     "通信再試行時だけ同じ ID を使う。受け取った job_id で ia_get_status を確認し、完了後に"
-    " ia_get_result で画像を表示する。unknown 時は自動再送しない。mock は試験画像と明示する。"
+    " ia_get_result に job_id だけを渡して完成版を表示する。合成前の画像は明示的に依頼された場合のみ指定。"
+    "表示時に画像ファイルを再作成しない。unknown 時は自動再送しない。mock は試験画像と明示する。"
 )
 
 
@@ -101,9 +103,12 @@ TOOLS = [
          obj({"source_job_id": ID, **REQUEST}, ("source_job_id",)), write=True),
     tool("ia_get_status", "進捗を確認", "IAのジョブ状態を取得。処理中は最大20秒待機できる。結果不明時の自動再送は禁止。",
          obj({"job_id": ID, "wait_seconds": integer(0, 20, "終了まで待機する秒数の上限。既定は0。")}, ("job_id",))),
-    tool("ia_get_result", "生成画像を表示", "生成結果・画像ID・送信条件・使用量とプレビューを取得。原寸は1枚ずつ指定。",
-         obj({"job_id": ID, "asset_id": {**ID, "description": "このジョブの出力画像を1枚に絞る。"},
-              "original": {"type": "boolean", "description": "原寸画像を取得。大きすぎる場合はプレビューを返す。"}},
+    tool("ia_get_result", "生成画像を表示",
+         "保存済みの完成画像を表示。通常はjob_idだけ指定。Webではプレビュー内で原寸も開けます。添付リンクの作成は不要。",
+         obj({"job_id": ID, "asset_id": {**ID, "description": "特定の1枚だけを取得。局所合成後はcompositeが完成版。"},
+              "original": {"type": "boolean", "description": "直接接続用の原寸取得。Webでは表示欄から原寸を読み込む。"},
+              "inspect_image": {"type": "boolean", "description": "画像の視覚的な分析を依頼された時だけtrue。表示だけなら省略。"},
+              "image_part": integer(0, 127, "原寸表示ボタンの内部取得用。会話から指定しない。")},
              ("job_id",)), view=True),
     tool("ia_cancel", "待機ジョブを取り消す", "指定した待機中のジョブを取り消す。送信開始後は取消不可。",
          obj({"job_id": ID}, ("job_id",)), write=True),

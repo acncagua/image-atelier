@@ -100,7 +100,7 @@ async def start(live, reuse_plugin=False):
         print("トンネル設定の保存先", archive)
     binary = tunnel_executable()
     token, runtime_key = credentials(tunnel_id)
-    app = http_app(make_server(IA_PORT, live), PORT, token)
+    app = http_app(make_server(IA_PORT, live, web=True), PORT, token)
     env = client_environment(binary, tunnel_id, runtime_key, token, PORT)
     await serve(app, binary, env)
 

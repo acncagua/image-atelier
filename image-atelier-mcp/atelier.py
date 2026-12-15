@@ -3,6 +3,7 @@
 import asyncio
 import base64
 import hashlib
+import re
 import uuid
 
 import httpx
@@ -101,6 +102,23 @@ class Atelier:
     def __init__(self, client, live):
         self.client = client
         self.provider = "openai" if live else "mock"
+
+    async def original_range(self, asset_id, offset, length):
+        # ジョブの出力に含まれることを確認した画像だけを、IAの既存の原寸APIから取得する。
+        end = offset + length - 1
+        response = await self.client.get(f"assets/{asset_id}/original", headers={"Range": f"bytes={offset}-{end}"})
+        if response.status_code == 200:
+            # Range 非対応の旧IAでもツールの応答は指定部分だけに制限する。
+            total = len(response.content)
+            if offset < total:
+                return response.content[offset:end + 1], total
+        if response.status_code == 206:
+            match = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+)", response.headers.get("content-range", ""))
+            if match:
+                start, stop, total = map(int, match.groups())
+                if start == offset and stop == min(end, total - 1) and len(response.content) == stop - start + 1:
+                    return response.content, total
+        raise AtelierError("原寸画像の指定範囲を取得できません。IAの履歴から画像を確認してください。")
 
     async def api(self, path, *, body=None, token=None, binary=False, allow_missing=False):
         if body is None:

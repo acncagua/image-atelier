@@ -12,6 +12,8 @@ from atelier import AtelierError, REPLAY_KEYS, summary
 # 原寸は明示指定された1枚だけ。プレビューは会話とウィジェットの両方に載るので合計で制限する。
 MAX_ORIGINAL = 5_000_000
 PREVIEW_BUDGET = 128 * 1024
+# base64化後も1回あたり1MiBに収め、Web側の往復を減らす。
+PART_BYTES = 704 * 1024
 
 
 def make_preview(raw, budget):
@@ -43,8 +45,30 @@ def reply(data, images=(), previews=()):
     )
 
 
-async def result(ia, job_id, asset_id=None, original=False):
+async def original_part(ia, job, asset_id, index):
+    # 大きなPNGを会話の画像添付に変換させず、表示欄だけで受け取る。
+    output = next((item for item in job["outputs"] if item["id"] == asset_id), None)
+    if not output or job["status"] not in ("completed", "local_error"):
+        raise AtelierError("取得対象の出力画像がありません。")
+    offset = index * PART_BYTES
+    if offset >= MAX_ORIGINAL:
+        raise AtelierError("原寸画像の指定範囲が上限を超えています。")
+    part, total = await ia.original_range(asset_id, offset, PART_BYTES)
+    if total > MAX_ORIGINAL:
+        raise AtelierError("原寸画像が転送上限を超えています。IAの履歴から取得してください。")
+    return types.CallToolResult(
+        content=[types.TextContent(type="text", text="原寸画像を読み込んでいます。")],
+        structuredContent={"job_id": job["id"], "asset_id": asset_id, "index": index, "total": total},
+        _meta={"imagePart": base64.b64encode(part).decode("ascii"), "sha256": output["sha256"]},
+    )
+
+
+async def result(ia, job_id, asset_id=None, original=False, *, web=False, inspect_image=False, image_part=None):
     job = await ia.job(job_id)
+    if image_part is not None:
+        if not asset_id or original or inspect_image:
+            raise AtelierError("原寸の分割取得にはjob_id、asset_idとimage_partを指定してください。")
+        return await original_part(ia, job, asset_id, image_part)
     data = summary(job)
     p = job["params"]
     data["settings"] = {k: p[k] for k in REPLAY_KEYS if k in p and k not in ("strokes", "change", "keep")}
@@ -54,7 +78,7 @@ async def result(ia, job_id, asset_id=None, original=False):
     selected = [item for item in data["outputs"] if not asset_id or item["id"] == asset_id]
     if not selected:
         raise AtelierError("このジョブに指定した出力画像はありません。")
-    if original and len(selected) != 1:
+    if original and not web and len(selected) != 1:
         raise AtelierError("原寸画像を取得するには、出力をasset_idで1枚に絞ってください。")
     # IAは1枚ごとに生出力と合成結果をこの順で記録する。初回は完成版だけを送る。
     if p.get("composite") and job["status"] == "completed":
@@ -74,7 +98,14 @@ async def result(ia, job_id, asset_id=None, original=False):
         encoded = base64.b64encode(preview).decode("ascii")
         previews.append({"id": item["id"], "src": f"data:{preview_mime};base64,{encoded}"})
         item["mime_type"] = mime
-        if original and len(raw) <= MAX_ORIGINAL:
+        if len(raw) <= MAX_ORIGINAL:
+            item["original_bytes"] = len(raw)
+        if web:
+            # 表示用画像は _meta のみに載せる。視覚的な分析時のみ縮小画像を会話にも渡す。
+            item["returned"] = "preview"
+            if inspect_image:
+                images.append(types.ImageContent(type="image", mimeType=preview_mime, data=encoded))
+        elif original and len(raw) <= MAX_ORIGINAL:
             item["returned"] = "original"
             images.append(types.ImageContent(type="image", mimeType=mime, data=base64.b64encode(raw).decode("ascii")))
         else:
@@ -82,4 +113,11 @@ async def result(ia, job_id, asset_id=None, original=False):
             images.append(types.ImageContent(type="image", mimeType=preview_mime, data=encoded))
             if original:
                 data["message"] += " 原寸画像が転送上限を超えたため、プレビューを表示します。原寸はIAで取得できます。"
+    if web:
+        data["outputs"].sort(key=lambda item: "returned" not in item)
+        data["display_ids"] = [item["id"] for item in selected]
+        data["display_hint"] = (
+            "完成画像は表示欄で確認できます。ファイルを作成せず、添付リンクを記載しないでください。"
+            "原寸は回答完了後に「原寸を開く」から、またはIAの履歴から確認できます。"
+        )
     return reply(data, images, previews)
