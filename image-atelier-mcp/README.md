@@ -6,7 +6,15 @@ ChatGPT で会話した内容をもとに、Windows 上の Image Atelier（IA）
 
 IAを別途起動し、実API送信を有効にしてから [start-live.bat](start-live.bat) をダブルクリックします。既にモックが動いている場合は、先にMCPの端末で Ctrl+C を押してください。
 
-このバッチはMCPと接続用トンネルを起動します。トンネルIDは `dist\image-atelier-mcp-chatgpt.zip` から読み取ります。認証情報の環境変数が未設定の場合は、登録時のBearerトークン、トンネル用ランタイムAPIキーの順に入力します。接続中は端末を開いておきます。
+このバッチはMCPと接続用トンネルを起動します。トンネルIDは `dist\image-atelier-mcp-chatgpt.zip` から読み取ります。接続中は端末を開いておきます。
+
+### 初回の保存とキーの更新
+
+初回はChatGPTのプラグインに登録したBearerトークン本体（先頭の `Bearer ` は省略）、トンネル用ランタイムAPIキーの順に入力し、それぞれ Enter を押します。入力中は文字が表示されません。両方の入力が終わると、Windows資格情報マネージャーにトンネルごとにまとめて保存します。同じPC・同じWindowsユーザーでの次回起動は `start-live.bat` のダブルクリックだけです。
+
+事前に登録するときやキーを更新するときは [set-credentials.bat](set-credentials.bat) をダブルクリックします。既存のトンネル用ZIPがあればIAとMCPの起動状態にかかわらず登録できます。新しい値はMCPの次回起動から使われます。Bearerトークンを変更した場合はChatGPT側の接続にも同じ値を設定してください。
+
+保存先は「資格情報マネージャー」→「Windows 資格情報」→「汎用資格情報」の `ImageAtelierMCP/<トンネルID>` です。保存を解除するには対象の項目を削除します。次回起動時に再入力を求められます。
 
 ## この PC で ChatGPT に接続する
 
@@ -14,17 +22,17 @@ IAを別途起動し、実API送信を有効にしてから [start-live.bat](sta
 
 1. [OpenAI Platform の Tunnels](https://platform.openai.com/settings/organization/tunnels) で、使う ChatGPT ワークスペースに関連付けた Secure MCP Tunnel を選ぶか作成します。トンネル ID と、実行用の Tunnels Read + Use 権限を持つランタイム API キーを用意します。作成には Tunnels Read + Manage 権限が必要です。
 2. プラグインの接続用に、パスワード管理アプリ等でランダムな英数字を32文字以上生成し保管します。この値が Bearer トークンです。画像生成の API キーは IA 側で管理します。認証情報はそれぞれ専用の入力欄に入れます。
-3. [IA の起動コマンド](../image-atelier/start.cmd) で IA を起動し、[start-chatgpt.cmd](start-chatgpt.cmd) を開きます。トンネル ID、Bearer トークン、ランタイム API キーを順に入力します。認証情報の入力中は文字が表示されません。IA と MCP の端末は使用中開いておきます。
+3. [IA の起動コマンド](../image-atelier/start.cmd) で IA を起動し、[start-chatgpt.cmd](start-chatgpt.cmd) を開きます。トンネル ID を入力し、初回は上の手順で認証情報を保存します。IA と MCP の端末は使用中開いておきます。
 4. [ChatGPT のプラグイン](https://chatgpt.com/plugins) で、作成された `dist\image-atelier-mcp-chatgpt.zip` を個人用にアップロードし、インストールします。接続時の API キー欄には手順2のトークン本体を入力します。プラグインのアップロードやカスタム MCP の接続には、対象アカウントの権限が必要です。
 5. 新しい Chat で `@Image Atelier` を選び「モックで1024×1024を2枚生成して、結果を見せて」と依頼します。IA のテストパターンと画像切替ボタンが表示されます。モックも IA の通常の履歴と保存先を使います。
-6. 実際に生成するときは MCP の端末を Ctrl+C で止め、IA の設定で実 API 送信を有効にし、同じ接続情報で以下を実行します。実 API の生成・編集・再生成には API 料金が発生します。
+6. 実際に生成するときは MCP の端末を Ctrl+C で止め、IA の設定で実 API 送信を有効にし、以下を実行します。実 API の生成・編集・再生成には API 料金が発生します。
 
 ```powershell
 Set-Location -LiteralPath 'D:\Dev\CODEX IMAGE UI\image-atelier-mcp'
 .\start-live.bat
 ```
 
-接続用の環境変数は順に `CONTROL_PLANE_TUNNEL_ID`、`IA_MCP_TOKEN`、`CONTROL_PLANE_API_KEY` です。値を設定してある場合は対話入力を省略できます。ZIP に含まれるのはプラグイン定義、トンネル ID と認証方式を含む接続設定、Skill の3ファイルです。トンネル ID や Skill を変えたら ZIP を再登録してください。
+初回のトンネル ID は環境変数 `CONTROL_PLANE_TUNNEL_ID` でも指定できます。通常起動では `IA_MCP_TOKEN`、`CONTROL_PLANE_API_KEY` の各環境変数が設定されている場合、それぞれの値を保存済みの値より優先します。ZIP に含まれるのはプラグイン定義、トンネル ID と認証方式を含む接続設定、Skill の3ファイルです。トンネル ID や Skill を変えたら ZIP を再登録してください。
 
 [Secure MCP Tunnel の公式手順](https://developers.openai.com/api/docs/guides/secure-mcp-tunnels) · [プラグインの構成と認証](https://developers.openai.com/plugins/build/plugins) · [添付ファイルの仕様](https://developers.openai.com/plugins/reference)
 

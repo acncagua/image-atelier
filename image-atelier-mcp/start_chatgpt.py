@@ -2,7 +2,6 @@
 
 import argparse
 import asyncio
-from getpass import getpass
 import json
 import os
 from pathlib import Path
@@ -17,6 +16,7 @@ import uvicorn
 from atelier import Atelier, AtelierError
 from build_plugin import build, remote_server
 from ia_mcp import ROOT, http_app, make_server
+from tunnel_credentials import credentials
 
 PORT = 18796
 IA_PORT = 18791
@@ -35,13 +35,6 @@ def previous_tunnel_id():
         return tunnel_id
     except (BadZipFile, KeyError, TypeError, ValueError) as exc:
         raise ValueError("既存ZIPのトンネルIDを確認できません。start-chatgpt.cmd で接続を再設定してください。") from exc
-
-
-def credential(name, label):
-    value = os.environ.get(name) or getpass(label + "（入力は非表示）> ")
-    if not value.strip():
-        raise ValueError(label + "が必要です。")
-    return value
 
 
 async def serve(app, executable, tunnel_id, runtime_key):
@@ -63,7 +56,8 @@ async def serve(app, executable, tunnel_id, runtime_key):
         client = subprocess.Popen([str(executable), "run"], env=env)
         while not task.done():
             if client.poll() is not None:
-                raise RuntimeError("tunnel-clientが停止しました。トンネルIDと権限を確認してください。")
+                raise RuntimeError("tunnel-clientが停止しました。トンネルIDと権限を確認してください。"
+                                   "認証情報を更新するには set-credentials.bat を実行します。")
             await asyncio.sleep(.5)
         await task
     finally:
@@ -102,13 +96,8 @@ async def start(live, reuse_plugin=False):
         if not found:
             raise RuntimeError("公式のtunnel-client.exeを bin に置くか、PATHに追加してください。")
         binary = Path(found)
-    token = credential("IA_MCP_TOKEN", "プラグイン専用のBearerトークン（任意のランダムな32文字以上）")
-    if token.startswith("sk-"):
-        raise ValueError("プラグイン専用の独立したトークンを使ってください。")
+    token, runtime_key = credentials(tunnel_id)
     app = http_app(make_server(IA_PORT, live), PORT, token)
-    runtime_key = credential("CONTROL_PLANE_API_KEY", "トンネル用のランタイムAPIキー")
-    if token == runtime_key:
-        raise ValueError("プラグインとトンネルに別の資格情報を使用してください。")
     await serve(app, binary, tunnel_id, runtime_key)
 
 
@@ -116,11 +105,20 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--live", action="store_true", help="IAの実APIで生成する（有料）")
     parser.add_argument("--reuse-plugin", action="store_true", help="既存のChatGPT用ZIPからトンネルIDを読む")
+    parser.add_argument("--set-credentials", action="store_true", help="登録済みトンネルの認証情報を保存・更新する")
     args = parser.parse_args()
     try:
-        asyncio.run(start(args.live, args.reuse_plugin))
+        if args.set_credentials:
+            tunnel_id = previous_tunnel_id()
+            if not tunnel_id:
+                raise ValueError("先に start-live.bat でトンネルIDを設定してください。")
+            credentials(tunnel_id, replace=True)
+        else:
+            asyncio.run(start(args.live, args.reuse_plugin))
     except KeyboardInterrupt:
-        pass
+        parser.exit(130)
+    except EOFError:
+        parser.exit(1, "入力を中断しました。\n")
     except httpx.HTTPError:
         parser.exit(1, "Image Atelier を先に起動してください。\n")
     except (AtelierError, OSError, RuntimeError, ValueError) as exc:

@@ -97,9 +97,13 @@ def make_server(ia_port, live):
     return server
 
 
-def http_app(server, port, token):
-    if len(token) < 32 or not token.isascii() or any(c.isspace() for c in token):
+def validate_bearer(token):
+    if len(token) < 32 or not token.isascii() or not token.isprintable() or " " in token:
         raise ValueError("IA_MCP_TOKENには32文字以上の空白を含まない半角英数字等を設定してください。")
+
+
+def http_app(server, port, token):
+    validate_bearer(token)
     security = TransportSecuritySettings(allowed_hosts=[f"127.0.0.1:{port}", f"localhost:{port}"])
     manager = StreamableHTTPSessionManager(server, stateless=True, json_response=True, security_settings=security)
     credential = f"Bearer {token}".encode("ascii")

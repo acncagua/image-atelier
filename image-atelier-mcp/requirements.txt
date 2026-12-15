@@ -5,3 +5,4 @@ Pillow==12.3.0
 starlette==1.10.0
 uvicorn==0.57.0
 PyYAML==6.0.5
+pywin32==312; sys_platform == "win32"
