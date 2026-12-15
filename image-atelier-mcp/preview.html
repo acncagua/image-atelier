@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Image Atelier プレビュー</title>
+<style>
+  :root { color-scheme:light dark; --bg:#fff; --ink:#232626; --sub:#666e6c; --edge:#e4e7e5; --mat:#f4f5f4; }
+  @media(prefers-color-scheme:dark) {
+    :root { --bg:#212121; --ink:#f5f5f5; --sub:#b8bfbe; --edge:#424746; --mat:#161817; }
+  }
+  * { box-sizing:border-box }
+  [hidden] { display:none !important }
+  body { margin:0; color:var(--ink); background:var(--bg); font:14px/1.5 system-ui,"Yu Gothic UI",sans-serif; }
+  figure { margin:0; background:var(--mat); position:relative }
+  #picture { display:block; margin:auto; width:100%; height:auto; max-height:490px; object-fit:contain }
+  button { font:inherit; color:inherit; cursor:pointer; padding:0; border:1px solid var(--edge); border-radius:50%;
+           width:34px; height:34px; background:var(--bg); display:grid; place-items:center }
+  button:hover { background:var(--mat) }
+  button:focus-visible, summary:focus-visible { outline:2px solid #179e83; outline-offset:2px }
+  nav, header { display:flex; align-items:center; gap:10px }
+  nav { flex-shrink:0; font-size:13px; font-variant-numeric:tabular-nums }
+  nav button { font:22px/1 system-ui }
+  header { justify-content:space-between; padding:12px 16px }
+  strong { font-size:15px; font-weight:600 }
+  #info, #message { font-size:12px; color:var(--sub) }
+  #message { margin:0; padding:10px 16px; overflow-wrap:anywhere }
+  summary { cursor:pointer; font-weight:500; padding:10px 16px; border-top:1px solid var(--edge) }
+  #prompt { padding:0 16px 14px; white-space:pre-wrap; overflow-wrap:anywhere; max-height:195px; overflow:auto; font-size:13px }
+  @media(max-width:385px) { header { padding:10px; gap:6px } nav { gap:5px } strong { font-size:14px } }
+</style>
+</head>
+<body>
+<main>
+  <figure hidden><img id="picture" alt="生成結果"></figure>
+  <header hidden>
+    <div aria-live="polite"><strong id="size"></strong><div id="info"></div></div>
+    <nav aria-label="画像の切り替え" hidden>
+      <button id="back" aria-label="前の画像">‹</button>
+      <span id="counter"></span>
+      <button id="next" aria-label="次の画像">›</button>
+    </nav>
+  </header>
+  <p id="message" role="status">画像を読み込んでいます…</p>
+  <details hidden><summary>送信したプロンプト</summary><div id="prompt"></div></details>
+</main>
+<script>
+  const select = (query) => document.querySelector(query);
+  let items = [];
+  let current = 0;
+  let data = {};
+  let job;
+  function resize() {
+    window.parent.postMessage({jsonrpc:"2.0", method:"ui/notifications/size-changed",
+      params:{height:Math.ceil(select("main").getBoundingClientRect().height)}}, "*");
+  }
+  function show(offset) {
+    if (!items.length) return;
+    current = (current + offset + items.length) % items.length;
+    const item = items[current];
+    const picture = select("#picture");
+    picture.alt = "生成結果 " + (current + 1) + "枚目";
+    picture.src = item.src;
+    const label = item.kind === "composite" ? "局所合成" : item.mime_type?.split("/")[1]?.toUpperCase();
+    select("#size").textContent = [item.width + " × " + item.height, label].filter(Boolean).join(" · ");
+    const settings = data.settings || {};
+    const model = settings.model?.replace("gpt-image-", "GPT Image ").replace("-sunburst", " Sunburst").replace("-flare", " Flare");
+    const seconds = data.elapsed_seconds == null ? "" : data.elapsed_seconds + "秒";
+    const cost = data.estimated_usd == null ? "" : "約 $" + data.estimated_usd.toFixed(4);
+    select("#info").textContent = [model, settings.quality, seconds, cost].filter(Boolean).join(" · ");
+    select("#counter").textContent = (current + 1) + " / " + items.length;
+    select("nav").hidden = items.length < 2;
+  }
+  function render(result) {
+    const value = result?.structuredContent;
+    if (!value && !result?.isError) return;
+    const previews = result._meta?.previews || [];
+    const images = (result.content || []).filter(c => c.type === "image");
+    const outputs = (value?.outputs || []).filter(o => o.returned);
+    const rows = outputs.map((o, i) => {
+      const image = images[i];
+      const src = previews.find(p => p.id === o.id)?.src ||
+        (image && "data:" + image.mimeType + ";base64," + image.data);
+      return {...o, src};
+    }).filter(o => /^data:image\/(jpeg|webp|png);base64,/.test(o.src));
+    if (job && job === value?.job_id && items.length && !rows.length) return;
+    if (job !== value?.job_id) current = 0;
+    job = value?.job_id;
+    items = rows;
+    data = value || {};
+    select("figure").hidden = select("header").hidden = !items.length;
+    select("#prompt").textContent = data.settings?.prompt || "";
+    select("details").hidden = !data.settings?.prompt;
+    const message = select("#message");
+    message.textContent = data.message || result.content?.[0]?.text || "画像を取得できませんでした。";
+    if (!items.length && data.status === "completed") message.textContent = "画像を表示できません。IAの履歴から確認できます。";
+    message.hidden = items.length > 0 && data.message === "完了";
+    show(0);
+  }
+  select("#back").onclick = () => show(-1);
+  select("#next").onclick = () => show(1);
+  document.addEventListener("keydown", event => {
+    if (event.key === "ArrowRight") show(1);
+    if (event.key === "ArrowLeft") show(-1);
+  });
+  function fromHost() {
+    if (window.openai?.toolOutput) {
+      render({structuredContent:window.openai.toolOutput, _meta:window.openai.toolResponseMetadata});
+    }
+  }
+  window.addEventListener("openai:set_globals", fromHost);
+  window.addEventListener("message", event => {
+    if (event.source !== window.parent || event.data?.jsonrpc !== "2.0") return;
+    const message = event.data;
+    if (message.id === 1 && message.result) {
+      window.parent.postMessage({jsonrpc:"2.0", method:"ui/notifications/initialized"}, "*");
+      new ResizeObserver(resize).observe(select("main"));
+    }
+    if (message.method === "ui/notifications/tool-result") render(message.params);
+    if (message.method === "ui/resource-teardown") {
+      window.parent.postMessage({jsonrpc:"2.0", id:message.id, result:{}}, "*");
+    }
+  });
+  fromHost();
+  window.parent.postMessage({jsonrpc:"2.0", id:1, method:"ui/initialize", params:{
+    protocolVersion:"2026-01-26", appInfo:{name:"image-atelier-preview", version:"0.1.0"}, appCapabilities:{}
+  }}, "*");
+</script>
+</body>
+</html>

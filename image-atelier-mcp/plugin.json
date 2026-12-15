@@ -1,0 +1,15 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "image-atelier-mcp",
+  "version": "0.1.0",
+  "description": "Image Atelier の GPT Image API で会話から画像を生成・編集し、指定した条件で再生成します。",
+  "extensions": {
+    "com.openai": {
+      "interface": {
+        "displayName": "Image Atelier",
+        "shortDescription": "会話からイラストを生成・編集してIAに保存",
+        "defaultPrompt": "Image Atelier で今までに決めた構図を使い、2048×1152で1枚生成して。"
+      }
+    }
+  }
+}

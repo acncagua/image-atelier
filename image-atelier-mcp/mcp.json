@@ -1,0 +1,15 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json",
+  "mcpServers": {
+    "image-atelier": {
+      "type": "stdio",
+      "command": "uv",
+      "args": [
+        "run", "--no-project", "--python", "3.12",
+        "--with-requirements", "${PLUGIN_ROOT}/requirements.txt",
+        "${PLUGIN_ROOT}/ia_mcp.py", "--live"
+      ],
+      "cwd": "${PLUGIN_ROOT}"
+    }
+  }
+}

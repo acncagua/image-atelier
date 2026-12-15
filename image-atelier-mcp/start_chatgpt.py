@@ -1,0 +1,96 @@
+"""個人用の Secure MCP Tunnel とローカル MCP を同じ端末で起動する。"""
+
+import argparse
+import asyncio
+from getpass import getpass
+import os
+from pathlib import Path
+import shutil
+import subprocess
+
+import httpx
+import uvicorn
+
+from atelier import Atelier, AtelierError
+from build_plugin import build
+from ia_mcp import ROOT, http_app, make_server
+
+PORT = 18796
+IA_PORT = 18791
+
+
+def credential(name, label):
+    value = os.environ.get(name) or getpass(label + "（入力は非表示）> ")
+    if not value.strip():
+        raise ValueError(label + "が必要です。")
+    return value
+
+
+async def serve(app, executable, tunnel_id, runtime_key):
+    config = uvicorn.Config(app, host="127.0.0.1", port=PORT, access_log=False, proxy_headers=False)
+    server = uvicorn.Server(config)
+    task = asyncio.create_task(server.serve())
+    client = None
+    try:
+        while not server.started:
+            if task.done():
+                await task
+                raise RuntimeError("MCPを起動できません。")
+            await asyncio.sleep(.1)
+        env = {k: v for k, v in os.environ.items()
+               if k not in ("OPENAI_API_KEY", "OPENAI_ADMIN_KEY", "IA_MCP_TOKEN")}
+        env.update(CONTROL_PLANE_TUNNEL_ID=tunnel_id, CONTROL_PLANE_API_KEY=runtime_key,
+                   HEALTH_LISTEN_ADDR="127.0.0.1:0", MCP_OAUTH_DISCOVERY="disabled",
+                   MCP_SERVER_URL=f"http://127.0.0.1:{PORT}/mcp")
+        client = subprocess.Popen([str(executable), "run"], env=env)
+        while not task.done():
+            if client.poll() is not None:
+                raise RuntimeError("tunnel-clientが停止しました。トンネルIDと権限を確認してください。")
+            await asyncio.sleep(.5)
+        await task
+    finally:
+        server.should_exit = True
+        if client is not None and client.poll() is None:
+            client.terminate()
+            client.wait(timeout=10)
+        await task
+
+
+async def start(live):
+    async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{IA_PORT}/api/", trust_env=False) as http:
+        caps = await Atelier(http, live).capabilities()
+        if not caps["ready"]:
+            raise AtelierError("IAのワーカー状態を確認してください。実行モードではAPI設定と実API送信の有効化も必要です。")
+    print("実APIで生成します（有料）。" if live else "モックで起動します。実APIを使うときは --live を指定してください。")
+    tunnel_id = os.environ.get("CONTROL_PLANE_TUNNEL_ID") or input("Secure MCP Tunnel ID > ").strip()
+    if not tunnel_id:
+        raise ValueError("接続するトンネルIDを指定してください。")
+    archive = build(tunnel_id=tunnel_id)
+    print("ChatGPTに登録するZIP", archive)
+    binary = ROOT / "bin/tunnel-client.exe"
+    if not binary.is_file():
+        found = shutil.which("tunnel-client")
+        if not found:
+            raise RuntimeError("公式のtunnel-client.exeを bin に置くか、PATHに追加してください。")
+        binary = Path(found)
+    token = credential("IA_MCP_TOKEN", "プラグイン専用のBearerトークン（任意のランダムな32文字以上）")
+    if token.startswith("sk-"):
+        raise ValueError("プラグイン専用の独立したトークンを使ってください。")
+    app = http_app(make_server(IA_PORT, live), PORT, token)
+    runtime_key = credential("CONTROL_PLANE_API_KEY", "トンネル用のランタイムAPIキー")
+    if token == runtime_key:
+        raise ValueError("プラグインとトンネルに別の資格情報を使用してください。")
+    await serve(app, binary, tunnel_id, runtime_key)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--live", action="store_true", help="IAの実APIで生成する（有料）")
+    try:
+        asyncio.run(start(parser.parse_args().live))
+    except KeyboardInterrupt:
+        pass
+    except httpx.HTTPError:
+        parser.exit(1, "Image Atelier を先に起動してください。\n")
+    except (AtelierError, OSError, RuntimeError, ValueError) as exc:
+        parser.exit(1, f"{exc}\n")
