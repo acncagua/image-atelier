@@ -11,7 +11,7 @@ import yaml
 
 ROOT = Path(__file__).resolve().parent
 SKILL = "skills/ia-prompt/SKILL.md"
-LOCAL_FILES = ("ia_mcp.py", "atelier.py", "results.py", "toolspec.py", "requirements.txt", "preview.html")
+LOCAL_FILES = ("ia_mcp.py", "atelier.py", "history.py", "results.py", "toolspec.py", "requirements.txt", "preview.html")
 
 
 def remote_server(tunnel_id=None, url=None):

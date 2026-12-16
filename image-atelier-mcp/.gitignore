@@ -5,3 +5,4 @@ dist/
 bin/
 .env
 personal-tunnel.local.json
+.job-links/

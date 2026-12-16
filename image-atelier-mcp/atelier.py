@@ -99,9 +99,10 @@ async def download_file(file, maximum):
 
 
 class Atelier:
-    def __init__(self, client, live):
+    def __init__(self, client, live, *, history=None):
         self.client = client
         self.provider = "openai" if live else "mock"
+        self.history = history
 
     async def original_range(self, asset_id, offset, length):
         # ジョブの出力に含まれることを確認した画像だけを、IAの既存の原寸APIから取得する。
@@ -174,6 +175,8 @@ class Atelier:
         return result
 
     async def cancel(self, job_id):
+        if self.history:
+            self.history.check_source(job_id)
         job = await self.job(job_id)
         if job["params"]["provider"] != self.provider:
             raise AtelierError("実行モードが異なるジョブは取り消せません。")
@@ -226,6 +229,11 @@ class Atelier:
         request_id = args.get("request_id") or uuid.uuid4().hex
         job_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"image-atelier-mcp:{request_id}"))
         previous = await self.job(job_id, missing_ok=True)
+        if self.history and not args.get("allow_other_chat"):
+            if tool == "ia_regenerate":
+                self.history.check_source(args["source_job_id"])
+            else:
+                await self.history.check_images(self, args)
         if tool == "ia_regenerate":
             source = await self.job(args["source_job_id"])
             if source["status"] != "completed":
@@ -255,6 +263,8 @@ class Atelier:
             target = await self.api(f"assets/{p['target']}")
             if (p["width"], p["height"]) != (target["width"], target["height"]):
                 raise AtelierError("元画像と同じ寸法で局所合成してください。")
+        if self.history and self.provider == "openai":
+            self.history.reserve(job_id, args.get("source_job_id"), previous)
         # IAがジョブIDと入力の一致を原子的に検査する。応答喪失時も自動再送しない。
         try:
             job = await self.api("jobs", body=p, token=boot["token"])

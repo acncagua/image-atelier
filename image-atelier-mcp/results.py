@@ -16,10 +16,10 @@ PREVIEW_BUDGET = 128 * 1024
 PART_BYTES = 704 * 1024
 
 
-def make_preview(raw, budget):
+def make_preview(raw, budget, *, edge_limit=1024):
     with Image.open(io.BytesIO(raw)) as image:
         mime = Image.MIME[image.format]
-        image.thumbnail((1024, 1024), Image.Resampling.LANCZOS)
+        image.thumbnail((edge_limit, edge_limit), Image.Resampling.LANCZOS)
         rgba = image.convert("RGBA")
         if rgba.getchannel("A").getextrema()[0] < 255:
             output = io.BytesIO()

@@ -23,6 +23,7 @@ from starlette.responses import PlainTextResponse
 from starlette.routing import Route
 
 from atelier import Atelier, AtelierError
+from history import History
 from results import result
 from toolspec import INSTRUCTIONS, LEGACY_VIEW_URI, TOOLS, VIEW_TYPE, VIEW_URI
 
@@ -37,11 +38,18 @@ def failure(text):
 
 async def dispatch(ia, name, args, *, web=False):
     if name == "ia_get_capabilities":
-        return await ia.capabilities()
+        return {**await ia.capabilities(), "chat_identified": bool(ia.history.chat)}
+    if name == "ia_get_history":
+        return await ia.history.get(ia, **args)
     if name == "ia_get_status":
-        return await ia.status(**args)
+        status = await ia.status(**args)
+        status["relation"] = ia.history.relation(ia.history.link(args["job_id"]))
+        return status
     if name == "ia_get_result":
-        return await result(ia, web=web, **args)
+        response = await result(ia, web=web, **args)
+        if response.structuredContent and "image_part" not in args:
+            response.structuredContent["relation"] = ia.history.relation(ia.history.link(args["job_id"]))
+        return response
     if name == "ia_cancel":
         return await ia.cancel(**args)
     if name in ("ia_generate", "ia_edit", "ia_regenerate"):
@@ -49,8 +57,10 @@ async def dispatch(ia, name, args, *, web=False):
     raise AtelierError("未対応のツールです。")
 
 
-def make_server(ia_port, live, *, web=False):
-    server = Server("image-atelier-mcp", version="0.2.2", instructions=INSTRUCTIONS)
+def make_server(ia_port, live, *, web=False, history_dir=None):
+    server = Server("image-atelier-mcp", version="0.3.0", instructions=INSTRUCTIONS)
+    if history_dir is None:
+        history_dir = Path(os.environ.get("PLUGIN_DATA") or ROOT) / ".job-links"
     base = f"http://127.0.0.1:{ia_port}/api/"
 
     @server.list_tools()
@@ -79,8 +89,10 @@ def make_server(ia_port, live, *, web=False):
             location = ".".join(str(part) for part in error.path) or "引数"
             return failure(f"{location} の指定を確認してください（{error.validator}）。")
         try:
+            meta = server.request_context.meta
+            history = History(history_dir, meta.model_dump(by_alias=True) if meta else {})
             async with httpx.AsyncClient(base_url=base, trust_env=False, timeout=30) as client:
-                data = await dispatch(Atelier(client, live), name, arguments, web=web)
+                data = await dispatch(Atelier(client, live, history=history), name, arguments, web=web)
             if isinstance(data, types.CallToolResult):
                 return data
             if web and data.get("outputs"):

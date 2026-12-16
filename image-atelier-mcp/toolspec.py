@@ -6,12 +6,14 @@ VIEW_URI = "ui://image-atelier/preview-v2.html"
 LEGACY_VIEW_URI = "ui://image-atelier/preview-v1.html"
 VIEW_TYPE = "text/html;profile=mcp-app"
 INSTRUCTIONS = (
-    "Image Atelier（IA）の画像生成・編集専用。会話の確定事項と画像ごとの役割を含む最終指示文を"
-    "prompt にまとめる。ia_get_capabilities で接続先と寸法を確認。新規は ia_generate、元絵を修正する"
-    "場合は ia_edit、同じ入力で再生成する場合は ia_regenerate。各実行は別の request_id を使い、"
-    "通信再試行時だけ同じ ID を使う。受け取った job_id で ia_get_status を確認し、完了後に"
-    " ia_get_result に job_id だけを渡して完成版を表示する。合成前の画像は明示的に依頼された場合のみ指定。"
-    "表示時に画像ファイルを再作成しない。unknown 時は自動再送しない。mock は試験画像と明示する。"
+    "Image Atelier（IA）で生成・編集する。『前の画像』のIDが不明なら ia_get_history でこの会話だけを検索。"
+    "他の会話やIA全体の最新作に自動で切り替えない。候補が曖昧なら画像を確認してユーザーに選んでもらう。"
+    "ia_get_capabilities で設定を確認。会話の確定事項と資料の役割を prompt にまとめ、"
+    "新規は ia_generate、元絵の修正は ia_edit、元の条件で再生成は ia_regenerate。"
+    "実行ごとに固有の request_id を使い、通信再試行時だけ同じIDを維持する。ia_get_status で完了を確認後、"
+    "生成・編集結果は ia_get_result(job_id, inspect_image=true) の完成画像を実際に見て点検。"
+    "表示だけなら job_id だけを渡す。追加の有料修正はユーザーの許可範囲内だけ。unknown 時は再送禁止。"
+    "mock は試験画像と明示する。"
 )
 
 
@@ -51,7 +53,23 @@ REQUEST = {
                    "description": "実行単位の一意なID。通信再試行時は同じIDを再利用。省略時に自動発行。"},
     "prompt": {"type": "string", "minLength": 1, "maxLength": 32000,
                "description": "APIへそのまま送る最終指示文。各画像の役割・変更点・維持条件も含める。"},
+    "allow_other_chat": {"type": "boolean",
+                         "description": "他のチャットの特定画像を使うようユーザーが明示したときのみtrue。"},
     **OPTIONS,
+}
+HISTORY = {
+    "scope": {"type": "string", "enum": ["chat", "all"], "default": "chat",
+              "description": "chatはこの会話のみ。allはユーザーがIA全体の検索を明示したとき専用。同一会話を優先。"},
+    "limit": {**integer(1, 20, "返すジョブ数。既定5件。"), "default": 5},
+    "job_id": {**ID, "description": "修正履歴をたどる起点のジョブID。"},
+    "asset_id": {**ID, "description": "起点の出力画像ID。job_idとの併用不可。"},
+    "direction": {"type": "string", "enum": ["ancestors", "children"],
+                  "description": "起点がある場合、ancestorsは起点から1つずつ過去へ、childrenは直接派生した版を列挙。"},
+    "query": {"type": "string", "minLength": 1, "maxLength": 200, "description": "指示文の部分一致検索。"},
+    "model": {"type": "string", "minLength": 1, "maxLength": 100},
+    "since": {"type": "string", "maxLength": 40, "description": "この時刻以降。タイムゾーン付きISO 8601。"},
+    "before": {"type": "string", "maxLength": 40, "description": "この時刻より前。タイムゾーン付きISO 8601。"},
+    "include_thumbnails": {"type": "boolean", "description": "画像を見分けるため先頭から最大5枚の縮小画像も取得。"},
 }
 INPUTS = {
     "references": array(FILE, 8, "Chatの添付画像。編集対象を含め最大8枚。"),
@@ -94,6 +112,10 @@ def tool(name, title, description, schema, *, write=False, files=(), view=False)
 TOOLS = [
     tool("ia_get_capabilities", "IAの設定を確認", "利用可能なGPT Imageの設定、解像度制限、接続状態と実行モードを取得。",
          obj({})),
+    tool("ia_get_history", "このチャットの画像履歴を確認",
+         "前回の画像・修正元・別の版を探す。通常は引数なしで同じチャットの完了済みGPT Image静止画を新しい順に取得。"
+         "起点指定で親子関係を追跡。見つからないときは他チャットの画像を推測せず、対象を確認する。",
+         obj(HISTORY)),
     tool("ia_generate", "イラストを生成", "IAで新規生成。参照画像も指定可能。実APIでは課金される。job_idを返す。",
          obj({**REQUEST, **INPUTS}, ("prompt",)), write=True, files=("references",)),
     tool("ia_edit", "画像を編集", "IAで元画像を編集。画像1は編集対象、画像2以降は参照資料。実APIでは課金される。",

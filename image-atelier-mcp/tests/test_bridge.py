@@ -73,6 +73,79 @@ class Backend(unittest.IsolatedAsyncioTestCase):
 class ApiPayload(Backend):
     fake_api = True
 
+    async def test_conversation_history_through_mcp(self):
+        folder = self.folder / "links"
+        token = secrets.token_urlsafe(32)
+        app = http_app(make_server(self.port, True, web=True, history_dir=folder), 18796, token)
+        async with app.router.lifespan_context(app), httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), headers={"Authorization": "Bearer " + token}) as http:
+            async with streamable_http_client("http://127.0.0.1:18796/mcp", http_client=http) as (r, w, _), ClientSession(r, w) as client:
+                await client.initialize()
+                chat_a = {"openai/session": "private-A", "openai/subject": "person"}
+                chat_b = {"openai/session": "private-B", "openai/subject": "person"}
+
+                async def call(tool, args, meta=chat_a):
+                    response = await client.call_tool(tool, args, meta=meta)
+                    self.assertFalse(response.isError, response.content[0].text)
+                    return response.structuredContent
+
+                async def submit(tool, args, meta=chat_a):
+                    sent = await call(tool, args, meta)
+                    status = await call("ia_get_status", {"job_id": sent["job_id"], "wait_seconds": 8}, meta)
+                    self.assertEqual(status["status"], "completed")
+                    return sent["job_id"], status["outputs"][0]["id"]
+
+                root, asset = await submit("ia_generate", BASE)
+                edit, finished = await submit("ia_edit", {
+                    "prompt": "手を修正", "target_id": asset, "composite": True,
+                    "strokes": [{"width": 15, "points": [[10, 10]]}]})
+                replay, _ = await submit("ia_regenerate", {"source_job_id": edit, "quality": "low"})
+                other, foreign = await submit("ia_generate", {"prompt": "別の作品"}, chat_b)
+                history = await call("ia_get_history", {})
+                self.assertTrue(history["chat_identified"])
+                self.assertEqual([row["job_id"] for row in history["items"]], [replay, edit, root])
+                self.assertNotIn(other, str(history))
+                self.assertNotIn("別の作品", str(history))
+                self.assertNotIn("private-A", str(history))
+                self.assertEqual(history["items"][1]["display_ids"], [finished])
+                self.assertEqual(history["items"][0]["parent_job_id"], edit)
+                self.assertEqual(history["items"][1]["parent_job_id"], root)
+                self.assertEqual(history["items"][2]["child_count"], 1)
+                chain = await call("ia_get_history", {"job_id": replay})
+                self.assertEqual([r["steps_back"] for r in chain["items"]], [0, 1, 2])
+                self.assertEqual(chain["items"][0]["operation"], "regenerate")
+                branch = await call("ia_get_history", {"asset_id": asset, "direction": "children"})
+                self.assertEqual([r["job_id"] for r in branch["items"]], [edit])
+                self.assertEqual((await call("ia_get_history", {"job_id": other}))["items"], [])
+                self.assertEqual((await call("ia_get_history", {}, {}))["items"], [])
+                self.assertEqual((await call("ia_get_history", {}, {"openai/subject": "person"}))["items"], [])
+                global_view = await call("ia_get_history", {"scope": "all"})
+                self.assertEqual(global_view["items"][-1]["relation"], "other_chat")
+                self.assertEqual(global_view["items"][-1]["job_id"], other)
+                small = await client.call_tool("ia_get_history", {"include_thumbnails": True, "limit": 1}, meta=chat_a)
+                self.assertTrue(small.structuredContent["has_more"])
+                self.assertEqual(small.content[1].type, "image")
+                with Image.open(io.BytesIO(base64.b64decode(small.content[1].data))) as img:
+                    self.assertLessEqual(max(img.size), 256)
+                inspected = await client.call_tool("ia_get_result", {"job_id": edit, "inspect_image": True}, meta=chat_a)
+                self.assertEqual(inspected.content[1].type, "image")
+                self.assertEqual(inspected.structuredContent["display_ids"], [finished])
+                for tool, args in [
+                    ("ia_edit", {"target_id": foreign, "prompt": "修正"}),
+                    ("ia_generate", {"reference_ids": [foreign], "prompt": "参考"}),
+                    ("ia_regenerate", {"source_job_id": other}),
+                    ("ia_get_history", {"limit": 21}),
+                    ("ia_get_history", {"session": "private-B"}),
+                ]:
+                    self.assertTrue((await client.call_tool(tool, args, meta=chat_a)).isError)
+                self.assertTrue((await client.call_tool("ia_generate", BASE, meta=chat_b)).isError)
+                self.assertEqual(len((await self.http.get("jobs")).json()), 4)
+                for link in folder.glob("*.json"):
+                    saved = link.read_text(encoding="utf-8")
+                    self.assertNotIn("private-", saved)
+                    self.assertNotIn("person", saved)
+                    self.assertNotIn("prompt", saved)
+
     async def test_live_request_without_network(self):
         ia = Atelier(self.http, True)
         job = await ia.submit("ia_generate", dict(BASE, complexity="low", quality="xhigh"))
@@ -121,7 +194,7 @@ class Bridge(Backend):
             self.client = client
             await client.initialize()
             listed = (await client.list_tools()).tools
-            self.assertEqual(len(listed), 7)
+            self.assertEqual(len(listed), 8)
             self.assertEqual({t.name for t in listed}, set(VALIDATORS))
             for tool in listed:
                 self.assertEqual(tool.annotations.readOnlyHint, tool.name.startswith("ia_get_"))
@@ -278,7 +351,7 @@ class Bridge(Backend):
             async with streamable_http_client(url, http_client=http) as (r, w, _), ClientSession(r, w) as client:
                 self.client = client
                 await client.initialize()
-                self.assertEqual(len((await client.list_tools()).tools), 7)
+                self.assertEqual(len((await client.list_tools()).tools), 8)
                 self.assertTrue((await self.call("ia_get_capabilities"))["ready"])
                 await self.gate(True)
                 job = await self.call("ia_generate", **BASE)
