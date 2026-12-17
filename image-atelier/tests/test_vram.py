@@ -86,6 +86,48 @@ class VRAM(unittest.TestCase):
         self.assertTrue(self.posts('/free'));self.action('release')
         self.assertFalse(any(p.startswith('strata') for _,p,_ in self.calls))
 
+    def test_unreserved_released_and_restarted_generation_never_resize_strata(self):
+        from vram_manager import VRAMManager
+        self.enable();self.gpu['free_mib']=0
+        for phase in ('unreserved','released','unconfirmed'):
+            with self.subTest(phase=phase):
+                if phase=='released':self.action('release')
+                if phase=='unconfirmed':self.manager=self.s.vram=VRAMManager(self.s)
+                self.calls.clear();state=self.manager.status()
+                self.assertEqual(state['phase'],phase);self.assertTrue(state['ready_for_generation']);self.assertIsNone(state['lease'])
+                job=self.s.submit(self.params());Worker(self.s).run(job['id'])
+                self.assertEqual(self.s.job(job['id'])['status'],'completed')
+                self.assertEqual(self.posts('/free'),[]);self.assertEqual(self.posts('strata/v1/vram'),[])
+
+    def test_missing_gpu_and_strata_telemetry_do_not_require_a_reserve_for_generation(self):
+        self.enable()
+        with patch('gpu_status.inventory',return_value=[]),patch.object(strata,'probe',return_value={'state':'unknown','message':'unavailable'}):
+            state=self.manager.status();self.assertTrue(state['ready_for_generation']);self.assertIsNone(state['gpu'])
+            job=self.s.submit(self.params());Worker(self.s).run(job['id'])
+            self.assertEqual(self.s.job(job['id'])['status'],'completed')
+        self.assertEqual(self.posts('/free'),[]);self.assertEqual(self.posts('strata/v1/vram'),[])
+
+    def test_pending_resize_blocks_registration_and_execution_across_restart(self):
+        from vram_manager import VRAMManager
+        self.prepare()
+        self.pause=True;self.manager.start('acquire');self.assertTrue(self.entered.wait(2))
+        with self.assertRaises(ValueError):self.manager.before_generation(self.config)
+        self.finish.set();self.manager.thread.join(5)
+        self.action('release');self.pending_strata=True;self.action('acquire')
+        for restart in (False,True):
+            if restart:self.manager=self.s.vram=VRAMManager(self.s)
+            self.assertFalse(self.manager.status()['ready_for_generation'])
+            with self.assertRaises(ValueError):self.s.submit(self.params())
+            with self.assertRaises(ValueError):self.manager.before_generation(self.config)
+        self.reserve=18432;state=self.manager.status()
+        self.assertIsNone(state['pending']);self.assertTrue(state['ready_for_generation'])
+
+    def test_registered_job_checks_pending_operations_again_before_execution(self):
+        self.enable();job=self.s.submit(self.params())
+        self.manager.set(pending={'kind':'reserve'},phase='unknown')
+        Worker(self.s).run(job['id']);self.assertEqual(self.s.job(job['id'])['status'],'failed')
+        self.assertIsNone(self.graph);self.assertEqual(self.posts('strata/v1/vram'),[])
+
     def test_reserve_two_generations_keep_models_and_manual_free_before_null(self):
         self.prepare();s=self.action('acquire');self.assertEqual(s['phase'],'acquired');self.assertEqual(self.posts('strata/v1/vram'),[{'reserve_mib':18432}])
         for _ in range(2):
@@ -144,12 +186,12 @@ class VRAM(unittest.TestCase):
         s=self.manager.status()
         self.assertEqual(s['phase'],'acquired');self.assertEqual(s['lease']['shortfall_mib'],4096)
 
-    def test_unknown_free_measurement_is_not_treated_as_zero_or_ready(self):
+    def test_unknown_free_measurement_does_not_verify_a_lease_but_allows_generation(self):
         self.prepare();self.pending_strata=True
         self.assertEqual(self.action('acquire')['phase'],'unknown');self.reserve=18432
         peer=strata.probe(self.manager.config());peer['vram']['vram_free_mib']='unavailable'
         with patch.object(strata,'probe',return_value=peer):s=self.manager.status()
-        self.assertEqual(s['phase'],'unconfirmed');self.assertFalse(s['ready_for_generation']);self.assertIsNone(s['lease'])
+        self.assertEqual(s['phase'],'unconfirmed');self.assertTrue(s['ready_for_generation']);self.assertIsNone(s['lease'])
         self.assertIn('取得できません',s['message'])
 
     def test_queue_and_common_gpu_lock_refuse_ops_without_cancelling_others(self):
@@ -185,7 +227,8 @@ class VRAM(unittest.TestCase):
         with self.assertRaises(ValueError):self.manager.comfy_url_guard(self.config['url'],'http://127.0.0.1:8189')
         from vram_manager import VRAMManager
         restarted=VRAMManager(self.s);self.assertIsNone(restarted.snapshot()['lease']);self.assertEqual(restarted.snapshot()['phase'],'unconfirmed')
-        self.started=200;s=self.manager.status();self.assertIsNone(s['lease']);self.assertFalse(s['ready_for_generation'])
+        self.assertTrue(restarted.status()['ready_for_generation'])
+        self.started=200;s=self.manager.status();self.assertIsNone(s['lease']);self.assertTrue(s['ready_for_generation'])
         self.s.set_settings({**self.s.settings(),'strata':{**self.manager.config(),'enabled':False}});self.calls.clear();self.manager.status()
         self.assertFalse(any(p.startswith('strata') for _,p,_ in self.calls))
         with patch('gpu_status.inventory',return_value=[]):
@@ -193,14 +236,14 @@ class VRAM(unittest.TestCase):
 
     def test_offline_unloaded_auth_and_elastic_states_are_not_confused(self):
         self.enable();self.loaded=False;s=self.manager.status();self.assertEqual(s['peer']['state'],'unloaded');self.assertTrue(s['ready_for_generation'])
-        self.loaded=True;self.elastic=False;s=self.manager.status();self.assertEqual(s['peer']['state'],'unsupported');self.assertFalse(s['ready_for_generation'])
+        self.loaded=True;self.elastic=False;s=self.manager.status();self.assertEqual(s['peer']['state'],'unsupported');self.assertTrue(s['ready_for_generation'])
         def refused(r):raise httpx.ConnectError('[WinError 10061] actively refused')
         with patch.object(strata,'client',lambda cfg:httpx.Client(base_url=cfg['url'],transport=httpx.MockTransport(refused))):
             s=self.manager.status();self.assertEqual(s['peer']['state'],'offline');self.assertTrue(s['ready_for_generation'])
             job=self.s.submit(self.params());Worker(self.s).run(job['id']);self.assertEqual(self.s.job(job['id'])['status'],'completed')
             self.calls.clear();s=self.action('release');self.assertTrue(self.posts('/free'));self.assertEqual(self.posts('strata/v1/vram'),[])
         with patch.object(strata,'client',lambda cfg:httpx.Client(base_url=cfg['url'],transport=httpx.MockTransport(lambda r:httpx.Response(401)))):
-            s=self.manager.status();self.assertEqual(s['peer']['state'],'auth_error');self.assertFalse(s['ready_for_generation'])
+            s=self.manager.status();self.assertEqual(s['peer']['state'],'auth_error');self.assertTrue(s['ready_for_generation'])
 
     def test_failure_and_cancellation_do_not_auto_unload_or_resume(self):
         self.prepare();self.action('acquire');self.calls.clear();self.generation_error=True

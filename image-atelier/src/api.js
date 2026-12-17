@@ -1,5 +1,13 @@
 let token='';
-export async function api(path, body){
+const pendingReads=new Map();
+export function api(path,body){
+  // Slow polling must not queue another identical read every 1.5 seconds.
+  // Keep only in-flight GETs; mutations are never shared or retried here.
+  if(body!==undefined)return request(path,body);
+  if(!pendingReads.has(path))pendingReads.set(path,request(path).finally(()=>pendingReads.delete(path)));
+  return pendingReads.get(path);
+}
+async function request(path, body){
   const response=await fetch('/api/'+path,{method:body===undefined?'GET':'POST',headers:body===undefined?{}:{'Content-Type':'application/json','X-Atelier-Token':token},body:body===undefined?undefined:JSON.stringify(body)});
   const result=await response.json();
   if(!response.ok){const error=new Error(result.detail||'処理に失敗しました');error.status=response.status;throw error;}

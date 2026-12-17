@@ -19,6 +19,7 @@ from datetime import datetime, timezone
 from PIL import Image, ImageDraw, ImageOps
 import httpx
 from local_config import api_key
+from openai_http import openai_client
 from persistence import atomic_write, publish_new, migrate, now, safe_id
 from imaging import normalize, png, mask_image, api_mask, composite
 
@@ -45,20 +46,29 @@ def validate_size(w, h):
         not d['min_pixels'] <= w*h <= d['max_pixels'] or max(w,h)/min(w,h) > d['max_ratio']):
         raise ValueError('未対応の寸法です。各辺16の倍数、比率1:3〜3:1、各辺3840以下、655,360〜8,294,400画素。候補: 1920×1088 / 2048×1152（16:9） / 1024×1024。自動変更はしません。')
 
+def uses_target(p):
+    return p.get('mode')!='generate' or (p.get('format')=='gif' and bool(p.get('target')))
+
+def input_references(p):
+    if (p.get('mode')=='generate' and p.get('format')!='gif'
+            and not local_models.is_local(p.get('model')) and p.get('send_generation_refs') is False):
+        return []
+    return p.get('refs',[])
+
 def reference_instructions(p):
     if not p.get('reference_sheets'):return []
-    offset=1 if p.get('mode')=='generate' else 2
+    offset=2 if uses_target(p) else 1
     return [f'<image{index+offset}>は、同じ人物の複数方向を描いたリファレンス資料です。\nこの画像内の各人物像を、別々の人物として扱わないでください。'
-            for index,ref in enumerate(p.get('refs',[])) if ref['role']=='reference']
+            for index,ref in enumerate(input_references(p)) if ref['role']=='reference']
 
 def prompt_for(p):
     extra=reference_instructions(p)
     if local_models.is_local(p.get('model')):
         return '\n\n'.join([p.get('change',''),*extra]).strip() if extra else p.get('change','')
     lines=['モード: '+p['mode']];index=1
-    if p.get('target') and p['mode']!='generate':
-        lines.append('画像1: 編集対象。構図・ポーズ・背景・現在の仕上がりの基準。');index+=1
-    for ref in p.get('refs',[]):
+    if p.get('target') and uses_target(p):
+        lines.append('画像1: アニメーションの元画像。キャラクターの外見・頭身・衣装の基準。' if p.get('format')=='gif' else '画像1: 編集対象。構図・ポーズ・背景・現在の仕上がりの基準。');index+=1
+    for ref in input_references(p):
         lines.append(f"画像{index}: {ROLES[ref['role']]}。対象人物: {ref.get('person','指定なし')}");index+=1
     lines.extend(['変更すること:\n'+p.get('change',''),'維持すること:\n'+p.get('keep',''),*extra])
     return '\n\n'.join(lines)
@@ -99,8 +109,15 @@ def canonical_input(p):
             if result['mode']!='generate':result['hires_fix']=False
             if result['mode'] not in ('polish','inpaint'):result['sketch']=False
         if p.get('pe_job_id'):result['pe_job_id']=safe_id(p['pe_job_id'])
+    if CAP['models'].get(result['model'],{}).get('complexities'):
+        result['complexity']=p.get('complexity','high')
+    if result['format']=='gif':
+        result['gif_auto_size']=p.get('gif_auto_size',True)
+        result.update({key:p.get(key,limits['default']) for key,limits in CAP['gif'].items()})
     if type(p.get('reference_sheets',False)) is not bool:raise ValueError('リファレンス指定が不正です。')
     if p.get('reference_sheets'):result['reference_sheets']=True
+    if type(p.get('send_generation_refs',True)) is not bool:raise ValueError('参照資料の送信指定が不正です。')
+    if p.get('send_generation_refs') is False:result['send_generation_refs']=False
     result['feather']=float(result['feather'])
     return result
 
@@ -138,7 +155,7 @@ class Store:
             self.db.execute('INSERT OR REPLACE INTO settings VALUES (?,?)', ('config',json.dumps(data)))
             self.db.commit()
 
-    def asset(self, raw, name='image', parent=None, kind='input', identity=None, operation=None, output_category=None):
+    def asset(self, raw, name='image', parent=None, kind='input', identity=None, operation=None, output_category=None, gif_output=False):
         if kind == 'input' and len(raw) > CAP['max_file_bytes']:
             raise ValueError('ファイルは20MB以下にしてください。')
         ident=uuid.uuid5(uuid.NAMESPACE_URL,identity).hex if identity else uuid.uuid4().hex
@@ -146,13 +163,14 @@ class Store:
             with self.lock:
                 row=self.db.execute('SELECT meta FROM assets WHERE id=?',(ident,)).fetchone()
             if row:return json.loads(row[0])
-            image=normalize(raw)
+            image=normalize(raw,gif_output=True) if gif_output else normalize(raw)
             folder=self.path/'assets'/ident
             folder.mkdir(exist_ok=True)
             atomic_write(folder/'original.bin',raw)
             atomic_write(folder/'image.png',png(image))
             meta={'id':ident,'name':name[:240],'width':image.width,'height':image.height,
                   'parent':parent,'kind':kind,'sha256':hashlib.sha256(raw).hexdigest()}
+            if gif_output:meta['format']='gif'
             if output_category is not None:
                 if output_category not in OUTPUT_FIELDS:raise ValueError('保存先の区分が不正です。')
                 meta['output_category']=output_category
@@ -199,6 +217,11 @@ class Store:
     def file(self, ident):
         self.meta(ident)
         return self.path/'assets'/ident/'image.png'
+
+    def output_file(self, ident):
+        if self.meta(ident).get('format')=='gif':
+            return self.path/'assets'/ident/'original.bin','gif'
+        return self.path/'assets'/ident/'image.png','png'
 
     def job(self, ident):
         with self.lock:
@@ -254,23 +277,45 @@ class Store:
                     raise JobConflict('同じジョブIDで異なる入力は登録できません。新しく実行する場合は新しいIDが必要です。')
                 return job
             is_local=local_models.is_local(p['model']) or p['provider'] in ('qwen','comfyui')
+            model=CAP['models'].get(p['model'],{})
+            gif_output=p['format']=='gif'
             if is_local:local_models.validate(p)
-            else:validate_size(p['width'],p['height'])
-            if not is_local and (p['model'] not in CAP['models'] or p['quality'] not in CAP['models'][p['model']]['qualities']):
+            elif not gif_output:validate_size(p['width'],p['height'])
+            if not is_local and p['quality'] not in model.get('qualities',[]):
                 raise ValueError('未対応モデル・品質です。別モデルへの自動切替はしません。')
             if p['mode'] not in ('generate','polish','inpaint') or p['provider'] not in ('mock','openai','qwen','comfyui'):
                 raise ValueError('モード・接続方式が不正です。')
-            if type(p.get('n',1)) is not int or not 1<=p.get('n',1)<=4 or p.get('format','png') not in ('png','jpeg','webp'):
-                raise ValueError('生成枚数は1〜4枚、出力形式はPNG・JPEG・WebPから選んでください。')
+            if type(p['n']) is not int or not 1<=p['n']<=CAP['max_outputs']:
+                raise ValueError('生成枚数は1〜4枚から選んでください。')
+            if 'complexity' in p and p['complexity'] not in model['complexities']:
+                raise ValueError('構成の複雑さはlow・medium・highから選んでください。')
+            if gif_output:
+                if is_local or 'gif' not in model.get('generation_formats',[]) or p['mode'] not in ('generate','polish'):
+                    raise ValueError('GIFはGPT Image 2.6の新規生成・ブラッシュアップで選べます。')
+                if type(p['gif_auto_size']) is not bool:
+                    raise ValueError('GIFのフレーム寸法の指定が不正です。')
+                for key,limits in CAP['gif'].items():
+                    if type(p[key]) is not int or not limits['min']<=p[key]<=limits['max']:
+                        raise ValueError('GIFは2〜16フレーム、1フレーム20〜2000ミリ秒です。')
+                if p['frame_duration_ms']%10:
+                    raise ValueError('GIFの表示間隔は10ミリ秒単位で指定してください。')
+                if not p['gif_auto_size']:
+                    w,h=p['width'],p['height']
+                    if any(type(v) is not int or not 0<v<=CAP['dimensions']['max_edge'] or v%16 for v in (w,h)):
+                        raise ValueError('GIFの幅・高さは16の倍数で指定してください（各辺16〜3840px）。')
+                    if p['provider']=='mock' and w*h*p['frame_count']>32_000_000:
+                        raise ValueError('モックではフレーム寸法またはフレーム数を減らしてください。')
+            elif p['format'] not in CAP['formats']:
+                raise ValueError('出力形式はPNG・JPEG・WebPから選んでください。')
             if not p.get('prompt','').strip(): raise ValueError('送信指示文を確認してください。')
             if len(p['prompt'])>32000: raise ValueError('指示文は32,000文字以下にしてください。')
             feather=float(p.get('feather',0))
             if not math.isfinite(feather) or not 0<=feather<=100: raise ValueError('境界ぼかしは0〜100pxにしてください。')
             ids = []
-            if p['mode']!='generate':
+            if uses_target(p):
                 self.meta(p.get('target',''))
                 ids.append(p['target'])
-            for ref in p.get('refs',[]):
+            for ref in input_references(p):
                 if ref['role'] not in ROLES: raise ValueError('資料の役割が不正です。')
                 self.meta(ref['id']); ids.append(ref['id'])
             if is_local:
@@ -330,11 +375,12 @@ class Store:
         return Path(self.settings()[OUTPUT_FIELDS[category]]).expanduser()
 
     def export(self, ident, operation=None, category=None):
-        source=self.file(ident)
+        source,extension=self.output_file(ident)
         content=source.read_bytes()
         folder=self.output_folder(category or self.output_category(ident))
         folder.mkdir(parents=True,exist_ok=True)
-        dest=folder/(f"atelier_{operation}.png" if operation else f"atelier_{datetime.now():%Y%m%d_%H%M%S}_{uuid.uuid4().hex[:12]}.png")
+        stem=f"atelier_{operation}" if operation else f"atelier_{datetime.now():%Y%m%d_%H%M%S}_{uuid.uuid4().hex[:12]}"
+        dest=folder/f'{stem}.{extension}'
         digest=hashlib.sha256(content).hexdigest()[:16]
         candidate=dest
         for attempt in range(100):
@@ -343,7 +389,7 @@ class Store:
                 # Preserve both valid user files and legacy partial exports. Recover
                 # into a stable sibling so subsequent reprocessing is idempotent.
                 suffix='' if attempt==0 else f'_{attempt}'
-                candidate=dest.with_name(f'{dest.stem}_recovered_{digest}{suffix}.png')
+                candidate=dest.with_name(f'{dest.stem}_recovered_{digest}{suffix}.{extension}')
                 continue
             try:
                 publish_new(candidate,content)
@@ -357,19 +403,25 @@ def real_request(p, store):
     try:
         data={k:p[k] for k in ('model','quality','prompt')}
         data.update(size=f"{p['width']}x{p['height']}", n=p.get('n',1), output_format=p.get('format','png'))
+        if 'complexity' in p:data['complexity']=p['complexity']
+        if data['output_format']=='gif':
+            data.update({key:p[key] for key in CAP['gif']})
+            if p['gif_auto_size']:data['size']='auto'
         headers={'Authorization':'Bearer '+api_key()}
         # No SDK retry loop. POST is attempted once; ambiguous failures stay unknown.
-        with httpx.Client(timeout=httpx.Timeout(300,connect=20), follow_redirects=False, trust_env=False) as client:
+        operation = 'edit' if p['input_ids'] else 'generate'
+        with openai_client(timeout=httpx.Timeout(300,connect=20), log_dir=store.path,
+                           operation=operation, job_id=p['id']) as (client, extensions):
             if p['input_ids']:
                 files=[('image[]',(f'image_{i+1}.png',store.file(ident).read_bytes(),'image/png')) for i,ident in enumerate(p['input_ids'])]
                 if p['mode']=='inpaint':
                     m=store.meta(p['target']); mask=mask_image((m['width'],m['height']),p['strokes'])
                     files.append(('mask',('mask.png',api_mask(mask),'image/png')))
                 attempted=True
-                response=client.post('https://api.openai.com/v1/images/edits',data=data,files=files,headers=headers)
+                response=client.post('https://api.openai.com/v1/images/edits',data=data,files=files,headers=headers,extensions=extensions)
             else:
                 attempted=True
-                response=client.post('https://api.openai.com/v1/images/generations',json=data,headers=headers)
+                response=client.post('https://api.openai.com/v1/images/generations',json=data,headers=headers,extensions=extensions)
             response.raise_for_status()
             # Preserve successful HTTP bytes before decoding so malformed responses are recoverable.
             try:store.write_response(p['id'],response.content,response.headers.get('x-request-id'),http=True)
@@ -386,6 +438,20 @@ def real_request(p, store):
 
 def mock_request(p, store):
     time.sleep(0.4)
+    if p.get('format')=='gif':
+        size=(512,512) if p['gif_auto_size'] else (p['width'],p['height'])
+        frames=[]
+        for i in range(p['frame_count']):
+            image=Image.new('P',size)
+            image.putpalette([229,238,238,32,76,80,7,139,149])
+            draw=ImageDraw.Draw(image)
+            draw.text((2,2),'MOCK GIF',fill=1)
+            y=i%(size[1]-2)
+            draw.rectangle((size[0]-8,y,size[0]-2,y+2),fill=2)
+            frames.append(image)
+        buffer=io.BytesIO()
+        frames[0].save(buffer,format='GIF',save_all=True,append_images=frames[1:],duration=p['frame_duration_ms'],loop=0)
+        return [buffer.getvalue()]*p['n'],None,'mock-'+uuid.uuid4().hex
     def encode(image):
         if p.get('format','png')=='png': return png(image)
         buffer=io.BytesIO()

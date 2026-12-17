@@ -1,6 +1,16 @@
 {
-  "checked": "2026-09-11",
+  "checked": "2026-11-05",
   "models": {
+    "gpt-image-2.6-sunburst": {
+      "qualities": ["low", "medium", "high", "xhigh", "max", "auto"],
+      "complexities": ["low", "medium", "high"],
+      "generation_formats": ["gif"]
+    },
+    "gpt-image-2.6-flare": {
+      "qualities": ["low", "medium", "high", "xhigh", "max", "auto"],
+      "complexities": ["low", "medium", "high"],
+      "generation_formats": ["gif"]
+    },
     "gpt-image-2.5-sunburst": {
       "qualities": [
         "low",
@@ -35,6 +45,10 @@
     "webp"
   ],
   "max_images": 8,
+  "gif": {
+    "frame_count": {"min": 2, "max": 16, "default": 9},
+    "frame_duration_ms": {"min": 20, "max": 2000, "default": 200}
+  },
   "max_file_bytes": 20000000,
   "price_per_million": {
     "text_input": 5,
@@ -43,6 +57,8 @@
   },
   "sources": [
     "https://developers.openai.com/api/docs/guides/image-generation",
+    "https://developers.openai.com/api/docs/models/gpt-image-2.6-sunburst",
+    "https://developers.openai.com/api/docs/models/gpt-image-2.6-flare",
     "https://developers.openai.com/api/docs/models/gpt-image-2.5-sunburst",
     "https://developers.openai.com/api/docs/models/gpt-image-2.5-flare"
   ],

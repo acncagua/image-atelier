@@ -29,7 +29,7 @@ class VRAMManager:
             try:
                 previous=json.loads(self.file.read_text('utf-8'))
                 for k in ('resume_pending','pending','context'):self.state[k]=previous.get(k)
-                self.state.update(phase='unknown' if previous.get('pending') else 'unconfirmed',message='再起動後の状態は未確認です。保存済みの確保状態は復元しません。')
+                self.state.update(phase='unknown' if previous.get('pending') else 'unconfirmed',message='前回のVRAM操作結果は未確認です。先に状態を再確認してください。' if previous.get('pending') else '再起動後の確保状態は未確認ですが、画像生成は可能です。確保は任意です。')
             except (OSError,ValueError):self.state.update(phase='unknown',message='前回のVRAM操作記録を確認できません。')
 
     def bind(self,*workers):self.workers=workers
@@ -132,10 +132,10 @@ class VRAMManager:
                     with comfy.client(comfy.configuration(self.store)) as c:
                         marker=comfy.get(c,'/history/'+s['comfy_anchor']).get(s['comfy_anchor']) if s['comfy_anchor'] else None
                     if not marker or not self._lease_matches(s['lease'],config,peer,comfy.configuration(self.store)['url']):
-                        self.set(lease=None,comfy_confirmed=False,phase='unconfirmed',message='再起動・再接続・Strata状態変更を検出しました。一度解放して確保し直してください。')
+                        self.set(lease=None,comfy_confirmed=False,phase='unconfirmed',message='再起動・再接続・Strata状態変更で確保状態は未確認になりました。画像生成は可能です。再確保する場合は先に解放してください。')
                 except (httpx.HTTPError,ValueError):self.set(lease=None,comfy_confirmed=False,phase='unconfirmed',message='ComfyUIの確保状態を再確認できません。')
         s=self.snapshot();peer=s['peer']
-        s.update(config=config,managed=self.managed(),ready_for_generation=not s['busy'] and not s['pending'] and (not config['enabled'] or peer['state'] in ('offline','unloaded') or s['lease'] is not None))
+        s.update(config=config,managed=self.managed(),ready_for_generation=not s['busy'] and not s['pending'])
         s['operation_elapsed']=round(time.time()-s.get('operation_started',time.time()),1) if s['busy'] else None
         available=self.store.gpu_execution.acquire(blocking=False)
         s['gpu_jobs_busy']=not available
@@ -145,14 +145,11 @@ class VRAMManager:
         return s
 
     def registration_guard(self):
-        self.busy_guard();c=self.config();s=self.snapshot()
-        if c['enabled'] and s['peer']['state'] not in ('offline','unloaded') and not s['lease']:
-            raise ValueError('生成前に「画像生成用VRAMを確保」を実行してください。初回・状態未確認時は先に解放してください。')
+        self.busy_guard()
     def before_generation(self,comfy_config):
-        self.busy_guard();c=self.config()
-        if c['enabled']:
-            s=self.status();self.registration_guard()
-            if s['lease'] and not self._lease_matches(s['lease'],c,s['peer'],comfy_config['url']):raise ValueError('確保条件が変わりました。一度解放して確保し直してください。')
+        self.busy_guard()
+        if self.config()['enabled']:self.status()
+        self.registration_guard()
         with self.lock:self.state['comfy_confirmed']=False
     def start(self,action):
         config=self.config()

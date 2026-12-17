@@ -4,6 +4,7 @@ import io
 import json
 import os
 from pathlib import Path
+import ssl
 import sys
 import tempfile
 import unittest
@@ -16,6 +17,7 @@ from fastapi.testclient import TestClient
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 from core import Store, Worker, validate_size, prompt_for, real_request, usage_cost
 from imaging import png, normalize, mask_image, api_mask, composite
+from openai_http import openai_client
 from server import create_app
 
 class Tests(unittest.TestCase):
@@ -52,6 +54,33 @@ class Tests(unittest.TestCase):
         text=prompt_for(p)
         self.assertIn('画像1: 編集対象',text);self.assertIn('画像2: 顔立ちのみ',text);self.assertIn('画像3: 色',text)
         self.assertIn('画像1: 顔立ちのみ',prompt_for({**p,'mode':'generate'}))
+
+    def test_still_generation_sends_reference_images_unless_disabled(self):
+        response = httpx.Response(200, json={'data': [{'b64_json': 'aW1hZ2U='}]},
+                                  request=httpx.Request('POST', 'https://api.openai.com'))
+        self.s.set_settings({'live': True, 'limit_mode': 'off'})
+        with patch('core.api_key', return_value='test'), patch('core.httpx.Client') as transport:
+            post = transport.return_value.__enter__.return_value.post
+            post.return_value = response
+            for settings, operation in (({}, 'edits'), ({'send_generation_refs': True}, 'edits'),
+                                        ({'send_generation_refs': False}, 'generations')):
+                with self.subTest(settings=settings):
+                    p = self.p(mode='generate', provider='openai', reference_sheets=True,
+                               refs=[{'id': self.a['id'], 'role': 'reference'}], **settings)
+                    p['prompt'] = prompt_for(p)
+                    job = self.s.submit(p)
+                    real_request(job['params'], self.s)
+                    self.assertEqual(post.call_args.args[0], 'https://api.openai.com/v1/images/' + operation)
+                    if operation == 'edits':
+                        self.assertIn('<image1>', p['prompt'])
+                        self.assertEqual(job['params']['input_ids'], [self.a['id']])
+                        self.assertEqual([field for field, _ in post.call_args.kwargs['files']], ['image[]'])
+                    else:
+                        self.assertNotIn('画像1', p['prompt'])
+                        self.assertNotIn('<image1>', p['prompt'])
+                        self.assertEqual(job['params']['input_ids'], [])
+                        self.assertNotIn('files', post.call_args.kwargs)
+                        self.assertEqual(post.call_args.kwargs['json']['prompt'], p['prompt'])
     def test_duplicates_and_restart(self):
         p=self.p();j=self.s.submit(p);self.assertEqual(j['id'],self.s.submit(copy.deepcopy(p))['id'])
         self.assertNotEqual(j['id'],self.s.submit(self.p())['id'])
@@ -235,6 +264,81 @@ class Tests(unittest.TestCase):
             raw,usage,rid=real_request(j['params'],self.s)
             args,kwargs=client.post.call_args
             self.assertEqual(args[0],'https://api.openai.com/v1/images/edits');self.assertEqual([f[0] for f in kwargs['files']],['image[]','image[]','mask']);self.assertNotIn('input_fidelity',kwargs['data']);self.assertEqual(rid,'test-id')
+
+    def test_windows_ca_store_keeps_certificate_and_hostname_verification(self):
+        with (
+            patch('openai_http.sys.platform', 'win32'),
+            patch('openai_http.openai_ca_store', return_value='windows'),
+            patch.object(ssl.SSLContext, 'load_default_certs', autospec=True) as load_certs,
+            patch('openai_http.httpx.Client') as transport,
+        ):
+            with openai_client(timeout=20, log_dir=self.s.path, operation='connection_check'):
+                options = transport.call_args.kwargs
+                load_certs.assert_called_once_with(options['verify'], ssl.Purpose.SERVER_AUTH)
+                self.assertEqual(options['verify'].verify_mode, ssl.CERT_REQUIRED)
+                self.assertTrue(options['verify'].check_hostname)
+                self.assertFalse(options['trust_env'])
+                self.assertFalse(options['follow_redirects'])
+
+    def test_certificate_failure_is_logged_and_releases_only_unsent_job(self):
+        def tls_failure(url, **kwargs):
+            certificate = ssl.SSLCertVerificationError('private-test-marker')
+            certificate.verify_code = 19
+            certificate.verify_message = 'self-signed certificate in certificate chain'
+            kwargs['extensions']['trace']('connection.start_tls.failed', {'exception': certificate})
+            raise httpx.ConnectError('private-test-marker')
+
+        with (
+            patch('core.api_key', return_value='private-test-marker'),
+            patch('openai_http.openai_ca_store', return_value='certifi'),
+            patch('core.httpx.Client') as transport,
+        ):
+            post = transport.return_value.__enter__.return_value.post
+            post.side_effect = tls_failure
+            job = self.s.submit(self.p(provider='openai', mode='generate'))
+            self.assertEqual(job['reserved'], 1)
+            worker = Worker(self.s)
+            worker.run(job['id'])
+            result = self.s.job(job['id'])
+            self.assertEqual((result['status'], result['phase'], result['reserved']), ('failed', 'tls_certificate_failed', 0))
+            self.assertIn('未送信', result['message'])
+            post.assert_called_once()
+
+            post.side_effect = httpx.ReadTimeout('response timeout')
+            uncertain = self.s.submit(self.p(provider='openai', mode='generate'))
+            worker.run(uncertain['id'])
+            result = self.s.job(uncertain['id'])
+            self.assertEqual((result['status'], result['phase'], result['reserved']), ('unknown', 'dispatch_uncertain', 1))
+            self.assertEqual(post.call_count, 2)
+
+        log = (self.s.path / 'openai-tls.log').read_text(encoding='utf-8')
+        self.assertNotIn('private-test-marker', log)
+        entry, = map(json.loads, log.splitlines())
+        self.assertEqual((entry['job_id'], entry['operation'], entry['stage'], entry['verify_code']),
+                         (job['id'], 'generate', 'tls_handshake', 19))
+        self.assertGreaterEqual(entry['elapsed_ms'], 0)
+
+    def test_connection_check_displays_certificate_failure(self):
+        app = create_app(Path(self.temp.name) / 'connection-tls', False)
+        with (
+            TestClient(app) as client,
+            patch('server.api_key', return_value='private-test-key'),
+            patch('openai_http.openai_ca_store', return_value='certifi'),
+            patch('server.httpx.Client') as transport,
+        ):
+            certificate = ssl.SSLCertVerificationError('private-test-key')
+            error = httpx.ConnectError('private-test-key')
+            error.__cause__ = certificate
+            transport.return_value.__enter__.return_value.get.side_effect = error
+            response = client.post('/api/connection-check', json={}, headers={'X-Atelier-Token': app.state.token})
+            self.assertEqual(response.status_code, 400)
+            self.assertIn('証明書の検証', response.json()['detail'])
+            self.assertNotIn('private-test-key', response.text)
+            log = (app.state.store.path / 'openai-tls.log').read_text(encoding='utf-8')
+            self.assertEqual(json.loads(log)['operation'], 'connection_check')
+            self.assertNotIn('private-test-key', log)
+        app.state.store.db.close()
+
     def test_http_guards_and_restore(self):
         app=create_app(Path(self.temp.name)/'http',False)
         with TestClient(app) as client:

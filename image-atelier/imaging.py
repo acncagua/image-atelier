@@ -11,9 +11,12 @@ def png(image):
     image.save(out, format='PNG', icc_profile=SRGB)
     return out.getvalue()
 
-def normalize(raw):
+def normalize(raw, *, gif_output=False):
     with Image.open(io.BytesIO(raw)) as source:
-        if source.format not in ('PNG', 'JPEG', 'WEBP'):
+        if gif_output:
+            if source.format != 'GIF' or not source.is_animated:
+                raise ValueError('アニメーションGIFの応答を読み込めません。')
+        elif source.format not in ('PNG', 'JPEG', 'WEBP'):
             raise ValueError('PNG / JPEG / WebP のみ読み込めます。')
         if source.width * source.height > 40_000_000:
             raise ValueError('入力は4,000万画素以下にしてください。')

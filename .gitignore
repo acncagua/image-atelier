@@ -1,4 +1,5 @@
 image-atelier/.venv/
+image-atelier/.venv.*/
 image-atelier/.tmp/
 image-atelier/data/
 image-atelier/output/

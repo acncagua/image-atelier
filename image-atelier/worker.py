@@ -10,6 +10,7 @@ import core
 import qwen_backend
 import comfy_backend
 from persistence import atomic_write
+from openai_http import OpenAICertificateError
 from imaging import normalize, png, mask_image, api_mask, composite
 from output_paths import category_for_mode
 
@@ -129,6 +130,11 @@ class Worker:
                 if job:
                     job.update(status='failed',phase='preflight_failed',reserved=0,error_type=type(error).__name__,message='外部送信前の準備に失敗しました。API未送信です。')
                     self.persist(job)
+            except OpenAICertificateError as error:
+                if job:
+                    job.update(status='failed',phase='tls_certificate_failed',reserved=0,
+                               error_type=type(error).__name__,message=str(error))
+                    self.persist(job)
             except httpx.HTTPStatusError as error:
                 if job:
                     status=error.response.status_code
@@ -203,6 +209,7 @@ class Worker:
         previous=job.get('processing_items',{})
         raw_old=[o for o in job.get('outputs',[]) if o.get('kind')=='raw']
         composite_old=[o for o in job.get('outputs',[]) if o.get('kind')=='composite']
+        gif_output=p.get('format')=='gif'
         outputs=[];errors=[];warnings=[]
         for index,encoded in enumerate(items):
             record=previous.setdefault(str(index),{})
@@ -210,10 +217,13 @@ class Worker:
                 if legacy and 'raw' not in record and index<len(raw_old):record['raw']=raw_old[index]
                 if 'raw' not in record:
                     content=base64.b64decode(encoded,validate=True)
-                    record['raw']=s.asset(content,p['model']+'出力' if p['provider'] in ('qwen','comfyui') else 'API生出力' if p['provider']=='openai' else 'モック出力',p.get('target'),'raw',identity=f'{ident}:raw:{index}',output_category=category_for_mode(p['mode']))
+                    name=p['model']+'出力' if p['provider'] in ('qwen','comfyui') else 'API生出力' if p['provider']=='openai' else 'モック出力'
+                    record['raw']=s.asset(content,name,None if gif_output else p.get('target'),'raw',
+                        identity=f'{ident}:raw:{index}',output_category=category_for_mode(p['mode']),
+                        **({'gif_output':True} if gif_output else {}))
                 result=record['raw'];s.file(result['id'])
                 outputs.append(result)
-                if (result['width'],result['height'])!=core.local_models.output_size(p):warnings.append('要求寸法と実寸法が異なります。')
+                if not p.get('gif_auto_size') and (result['width'],result['height'])!=core.local_models.output_size(p):warnings.append('要求寸法と実寸法が異なります。')
                 # Only masked has already been feathered and pasted into the source.
                 already_composited=p['model']=='SDXL' and p.get('inpaint_area')=='masked'
                 if p['mode']=='inpaint' and p.get('composite') and not already_composited:
@@ -240,11 +250,11 @@ class Worker:
                 destination=exported.get(output['id'])
                 complete=False
                 if destination:
-                    try:complete=Path(destination).read_bytes()==s.file(output['id']).read_bytes()
+                    try:complete=Path(destination).read_bytes()==s.output_file(output['id'])[0].read_bytes()
                     except FileNotFoundError:pass
                 if not complete:
                     exported[output['id']]=s.export(output['id'],operation=f'{ident}-{output["id"]}')
-            except OSError:errors.append('保存先に書き込めません。PNGダウンロードで回収し、再処理で書き出しを再試行できます。')
+            except OSError:errors.append('保存先に書き込めません。ダウンロードで回収し、再処理で書き出しを再試行できます。')
         job.update(saved_paths=list(exported.values()),status='local_error' if errors else 'completed',
                    phase='local_processing_failed' if errors else 'exported',local_errors=errors,
                    message=' / '.join(errors+warnings) or (p['model']+'のローカル処理が完了しました。' if p['provider'] in ('qwen','comfyui') else '完了' if p['provider']=='openai' else 'モック処理が完了しました。画質評価には使えません。'))

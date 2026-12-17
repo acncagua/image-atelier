@@ -8,6 +8,35 @@ import {tagContext,insertTag} from '../src/tagCompletion.js';
 import {upscalePlan,upscaleDefaults,restoreUpscaleOptions} from '../src/upscalePlan.js';
 import {elapsedText} from '../src/jobResult.js';
 import {sketchEnabled} from '../src/sketch.js';
+import {promptEditorMode,restorePromptModes} from '../src/promptEditorMode.js';
+import {api} from '../src/api.js';
+
+test('overlapping polls share only pending GETs and release the gate after failures',async()=>{
+ const original=globalThis.fetch;let release,calls=0;
+ try{
+  globalThis.fetch=async()=>{calls++;await new Promise(resolve=>release=resolve);return new Response('{"ok":true}');};
+  const first=api('jobs'),second=api('jobs');assert.equal(first,second);assert.equal(calls,1);release();
+  assert.deepEqual(await first,{ok:true});await second;
+  globalThis.fetch=async()=>{calls++;return new Response('{"detail":"unavailable"}',{status:503});};
+  await assert.rejects(api('jobs'),e=>e.status===503);assert.equal(calls,2);
+  globalThis.fetch=async()=>{calls++;return new Response('{"ok":true}');};
+  assert.deepEqual(await api('jobs'),{ok:true});assert.equal(calls,3);
+  await Promise.all([api('jobs',{id:'first'}),api('jobs',{id:'second'})]);assert.equal(calls,5);
+ }finally{release?.();globalThis.fetch=original;}
+});
+
+test('prompt editor defaults and per-model manual choices survive draft storage',async()=>{
+ assert.equal(promptEditorMode('SDXL'),'tags');assert.equal(promptEditorMode('gpt-image-2.5-sunburst'),'instructions');
+ const promptModes={SDXL:'instructions','gpt-image-2.5-sunburst':'tags'};
+ const payload={promptModes,instructionEditors:{change:{selected:['background'],values:{background:'港'},extra:'original tags'},keep:{selected:['face'],values:{},extra:'keep text'}},p:{change:'original',keep:'keep',qwen_negative:'negative'}};
+ const before=structuredClone(payload);await writeRecord('drafts',{id:'prompt-modes',revision:1,schema:1,payload});
+ const restored=(await readRecord('drafts','prompt-modes')).payload;assert.deepEqual(restored,before);
+ const preferences=restorePromptModes(restored.promptModes);
+ assert.equal(promptEditorMode('SDXL',preferences),'instructions');assert.equal(promptEditorMode('gpt-image-2.5-sunburst',preferences),'tags');
+ assert.equal(promptEditorMode('gpt-image-2.5-flare',preferences),'instructions');
+ assert.deepEqual(restorePromptModes({SDXL:'unsupported',unknown:'tags'}),{});assert.deepEqual(restorePromptModes(null),{});
+ assert.equal(promptEditorMode('SDXL',restorePromptModes(undefined)),'tags');
+});
 
 test('Sketch color strokes, opacity and undo survive draft restoration',async()=>{
  const {localDefaults,selectLocalModel}=await import('../src/localModels.js');
@@ -229,8 +258,8 @@ test('instruction presets compose selected templates and extra text without dupl
  assert.deepEqual(parseInstructions('change',text),e);
  assert.equal(composeInstructions('change',{...e,selected:[]}),e.extra);
 });
-test('all 17 templates roundtrip including parameter defaults',()=>{
- assert.equal(instructionPresets.change.length,9);assert.equal(instructionPresets.keep.length,8);
+test('all 18 templates roundtrip including parameter defaults',()=>{
+ assert.equal(instructionPresets.change.length,10);assert.equal(instructionPresets.keep.length,8);
  for(const kind of ['change','keep'])for(const preset of instructionPresets[kind]){
   const text=composeInstructions(kind,{selected:[preset[0]],values:{},extra:''});
   const restored=parseInstructions(kind,text);assert.deepEqual(restored.selected,[preset[0]]);
@@ -333,7 +362,7 @@ test('dismissed PE results stay hidden even when old registration is polled agai
  assert.equal(enhancementVisible(job,'enhanced',true,'pe1','pe1'),true);
 });
 
-import {followedResult} from '../src/jobResult.js';
+import {followedResult,nextResultEdit} from '../src/jobResult.js';
 test('Qwen result tracking survives the intermediate local recovery state',()=>{
  let following=true;let shown=null;const image={id:'new-result'};
  for(const job of [{status:'sending',outputs:[]},{status:'local_error',outputs:[]},{status:'completed',outputs:[image]}]){
@@ -346,6 +375,21 @@ test('recoverable and incomplete results remain followed; completed GPU output f
  const image={id:'upscale'};assert.deepEqual(followedResult({status:'completed',output:image}),{image,done:true});
  assert.equal(followedResult({status:'cancelled'}).done,true);
  assert.equal(followedResult({status:'failed'}).done,true);
+});
+
+test('continuing an inpaint result preserves its mask and scales it to the new image',()=>{
+ const source={width:1024,height:768};
+ const strokes=[
+  {width:40,points:[[256,384],[512,576]],color:'#125678',opacity:0.75},
+  {width:20,points:[[512,576]],erase:true},
+ ];
+ const job={outputs:[],params:{mode:'inpaint',strokes,input_snapshots:[source]}};
+ assert.deepEqual(nextResultEdit(job,source),{mode:'inpaint',strokes});
+ assert.deepEqual(nextResultEdit(job,{width:512,height:576}),{mode:'inpaint',strokes:[
+  {...strokes[0],width:20,points:[[128,288],[256,432]]},
+  {...strokes[1],width:10,points:[[256,432]]},
+ ]});
+ assert.deepEqual(nextResultEdit({params:job.params},source),{mode:'polish',strokes:[]});
 });
 
 test('reference-sheet role and opt-in survive draft restoration',()=>{
@@ -374,9 +418,11 @@ test('SDXL defaults and Hires geometry survive draft restoration',async()=>{
  const selected=selectLocalModel({...qwenDefaults,...localDefaults,provider:'comfyui',quality:'medium',model:'Anima',mode:'generate',width:512,height:512},'SDXL');
  assert.equal(selected.clip_skip,2);assert.equal(selected.denoise,.7);assert.equal(selected.qwen_cfg,7);assert.equal(qwenProblem(selected),'');
  assert.equal(selected.scheduler,'automatic');
+ assert.equal(selected.qwen_seed,-1);assert.equal(selected.hires_fix,true);
+ assert.deepEqual(localOutputSize(selected),[1920,1088]);
  const p={...selected,hires_fix:true,hires_scale:1.5,hires_steps:10,hires_upscaler:'model:4x-UltraSharp.pth',inpaint_area:'masked',inpaint_padding:64,sampler:'euler',scheduler:'normal'};
  const restored=recoverDraft({p,refs:[],strokes:[],redo:[]},selected).payload.p;
- assert.deepEqual(restored,p);assert.deepEqual(localOutputSize(restored),[768,768]);
+ assert.deepEqual(restored,p);assert.deepEqual(localOutputSize(restored),[1440,832]);
  assert.deepEqual(localOutputSize({...restored,mode:'inpaint'},{width:641,height:479}),[641,479]);
  assert.equal(qwenProblem({...restored,mode:'inpaint'},{width:641,height:479}),'');
  assert.ok(qwenProblem({...restored,qwen_cfg:31}));assert.ok(qwenProblem({...restored,width:2048,hires_scale:4}));
@@ -394,7 +440,7 @@ test('SDXL Automatic follows Neo defaults while manual schedules survive restore
 
 test('SDXL edit modes ignore restored Hires flags and oversized second-pass settings',async()=>{
  const {selectLocalModel,localDefaults,localOutputSize,sdxlHiresEnabled}=await import('../src/localModels.js');
- const base=selectLocalModel({...qwenDefaults,...localDefaults,width:2048,height:1024,mode:'generate'},'SDXL');
+ const base={...selectLocalModel({...qwenDefaults,...localDefaults,mode:'generate'},'SDXL'),width:2048,height:1024};
  const old={...base,hires_fix:true,hires_scale:4,hires_steps:200};
  for(const mode of ['polish','inpaint']){
   const p={...old,mode};assert.equal(sdxlHiresEnabled(p),false);assert.deepEqual(localOutputSize(p),[2048,1024]);assert.equal(qwenProblem(p),'');

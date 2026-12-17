@@ -12,7 +12,7 @@ from persistence import atomic_write
 from managed_child import launch,reap_tree,tree_exited
 
 MODEL='Qwen-Image-2.1'
-DEFAULTS={'qwen_timing':False,'qwen_cfg':1.0,'qwen_negative':'','qwen_steps':40,'qwen_seed':42,'qwen_offload':'model','qwen_tile':512,'qwen_stride':384}
+DEFAULTS={'qwen_timing':False,'qwen_cfg':1.0,'qwen_negative':'','qwen_steps':40,'qwen_seed':-1,'qwen_offload':'model','qwen_tile':512,'qwen_stride':384}
 
 def validate(p):
     if type(p['qwen_timing']) is not bool:raise ValueError('時間計測の設定が不正です。')

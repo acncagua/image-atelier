@@ -5,6 +5,7 @@ from pathlib import Path
 from PIL import Image
 from imaging import normalize, mask_image, composite, png
 import sketch
+import lora
 
 DEFAULTS=json.loads(Path(__file__).with_name('sdxl_defaults.json').read_text('utf-8'))
 SCHEDULER_DEFAULTS=json.loads(Path(__file__).with_name('sdxl_scheduler_defaults.json').read_text('utf-8'))
@@ -51,9 +52,10 @@ def inspect(info):
     return {'nodes':list(info),'missing':[n for n in REQUIRED if n not in info],
             'checkpoint':choices('CheckpointLoaderSimple','ckpt_name'),'vae':choices('VAELoader','vae_name'),
             'samplers':choices('KSampler','sampler_name'),'schedulers':list(dict.fromkeys(['automatic',*choices('KSampler','scheduler')])),
-            'upscalers':upscalers}
+            'upscalers':upscalers,**lora.inspect(info,'sdxl')}
 
 def validate_models(available,config,p=None):
+    if p:lora.validate_available(available,p,'sdxl')
     if available['missing']:raise ValueError('SDXLに必要なノードがありません: '+', '.join(available['missing']))
     if config['checkpoint'] not in available['checkpoint']:raise ValueError('SDXLチェックポイントを選択し、一覧を再取得してください。')
     if config.get('vae') and config['vae'] not in available['vae']:raise ValueError('選択したVAEがComfyUIにありません。')
@@ -71,7 +73,8 @@ def workflow(p,config,seed,images,ident):
     graph={};scheduler=resolved_scheduler(p)
     def add(key,kind,**inputs):graph[str(key)]={'class_type':kind,'inputs':inputs};return [str(key),0]
     add(1,'CheckpointLoaderSimple',ckpt_name=config['checkpoint'])
-    clip=add(2,'CLIPSetLastLayer',clip=['1',1],stop_at_clip_layer=-p['clip_skip'])
+    model,raw_clip=lora.apply(graph,p.get('loras',[]),['1',0],['1',1])
+    clip=add(2,'CLIPSetLastLayer',clip=raw_clip,stop_at_clip_layer=-p['clip_skip'])
     vae=add(3,'VAELoader',vae_name=config['vae']) if config.get('vae') else ['1',2]
     def encode(key,clip,text,size):
         return add(key,'CLIPTextEncodeSDXL',clip=clip,text_g=text,text_l=text,width=size[0],height=size[1],crop_w=0,crop_h=0,target_width=size[0],target_height=size[1])
@@ -88,16 +91,17 @@ def workflow(p,config,seed,images,ident):
             mask_image_link=add(22,'ImageScale',image=mask_image_link,upscale_method='nearest-exact',width=size[0],height=size[1],crop='disabled')
             mask=add(23,'ImageToMask',image=mask_image_link,channel='red')
             latent=add(24,'SetLatentNoiseMask',samples=latent,mask=mask)
-    samples=add(6,'KSampler',model=['1',0],positive=positive,negative=negative,latent_image=latent,
+    samples=add(6,'KSampler',model=model,positive=positive,negative=negative,latent_image=latent,
                 seed=seed,steps=p['qwen_steps'],cfg=p['qwen_cfg'],sampler_name=p['sampler'],scheduler=scheduler,denoise=1.0 if p['mode']=='generate' else p['denoise'])
     pixels=add(7,'VAEDecode',samples=samples,vae=vae)
     if hires_enabled(p):
         final_size=sampling_size(p)
         different=bool(config.get('hires_checkpoint') and config['hires_checkpoint']!=config['checkpoint'])
-        hires_model=['1',0];hires_vae=vae;hires_clip=clip
+        hires_model=model;hires_vae=vae;hires_clip=clip
         if different:
             hires_model=add(30,'CheckpointLoaderSimple',ckpt_name=config['hires_checkpoint'])
-            hires_clip=add(31,'CLIPSetLastLayer',clip=['30',1],stop_at_clip_layer=-p['clip_skip'])
+            hires_model,hires_raw_clip=lora.apply(graph,p.get('loras',[]),hires_model,['30',1],prefix='hires_lora')
+            hires_clip=add(31,'CLIPSetLastLayer',clip=hires_raw_clip,stop_at_clip_layer=-p['clip_skip'])
             if not config.get('vae'):hires_vae=['30',2]
         mode,method=p['hires_upscaler'].split(':',1)
         if mode=='latent':

@@ -17,11 +17,12 @@ FILES={
     'FLUX.1-Kontext-dev':('flux1-kontext-dev.safetensors','t5xxl_fp16.safetensors','ae.safetensors'),
     'Anima':('anima-base-v1.0.safetensors','qwen_3_06b_base.safetensors','qwen_image_vae.safetensors'),
 }
+NOVA_ANIME='NovaAnimeAMV70.safetensors'
 
 def object_info():
     nodes={k:{} for k in (*c.REQUIRED,'DualCLIPLoader','EmptySD3LatentImage','CLIPTextEncode','FluxGuidance','ReferenceLatent','ImageScale','VAEEncode','ImageToMask','SetLatentNoiseMask')}
     encoders=list({v[1] for v in FILES.values()})+['clip_l.safetensors','mmproj-qwen.gguf','unrelated.safetensors']
-    for node,key,values in [('UNETLoader','unet_name',[v[0] for v in FILES.values()]+['flux2-dev.safetensors','flux1-fill-dev.safetensors']),('CLIPLoader','clip_name',encoders),('DualCLIPLoader','clip_name1',encoders),('VAELoader','vae_name',list({v[2] for v in FILES.values()}))]:
+    for node,key,values in [('UNETLoader','unet_name',[v[0] for v in FILES.values()]+['flux2-dev.safetensors','flux1-fill-dev.safetensors',NOVA_ANIME]),('CLIPLoader','clip_name',encoders),('DualCLIPLoader','clip_name1',encoders),('VAELoader','vae_name',list({v[2] for v in FILES.values()}))]:
         nodes[node]={'input':{'required':{key:[values]}}}
     return nodes
 
@@ -46,7 +47,8 @@ class LocalModels(unittest.TestCase):
             for model,(diffusion,encoder,vae) in FILES.items():
                 with self.subTest(model=model):
                     result=c.inspect(client,model)
-                    self.assertEqual(result['diffusion'],[diffusion])
+                    expected_diffusion=[diffusion,NOVA_ANIME] if model=='Anima' else [diffusion]
+                    self.assertEqual(result['diffusion'],expected_diffusion)
                     self.assertEqual(result['text_encoder'],[encoder])
                     self.assertEqual(result['vae'],[vae])
                     self.assertEqual(result['missing'],[])

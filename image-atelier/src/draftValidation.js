@@ -1,17 +1,32 @@
 import {localModels} from './localModels.js';
 import {validSketchColor} from './sketch.js';
+import {restorePromptModes} from './promptEditorMode.js';
+import {loraProblem} from './loraOptions.js';
+import capabilities from '../capabilities.json' with {type:'json'};
+import {gifLimits,normalizeImageFormat} from './imageOptions.js';
 // Keep recoverable text while rejecting shapes that would break the editor.
 export function recoverDraft(saved,defaults){
  const warnings=[];
  if(!saved||typeof saved!=='object')return {payload:{p:{...defaults}},warnings:['不正な下書きです。原データを保護しました。']};
  const payload={...saved,p:{...defaults}};
+ payload.promptModes=restorePromptModes(saved.promptModes);
  for(const key of Object.keys(defaults)){
   const value=saved.p?.[key];if(value===undefined)continue;
   if(typeof value!==typeof defaults[key]||(typeof value==='number'&&!Number.isFinite(value))){warnings.push('不正な設定 '+key+' を既定値で表示します。');continue;}
   payload.p[key]=value;
  }
- for(const [key,allowed] of Object.entries({mode:['generate','polish','inpaint','upscale'],provider:['mock','openai','qwen','comfyui'],model:['gpt-image-2.5-sunburst','gpt-image-2.5-flare',...Object.keys(localModels)],quality:['low','medium','high','xhigh','max','auto'],format:['png','jpeg','webp']})){
+ for(const [key,allowed] of Object.entries({mode:['generate','polish','inpaint','upscale'],provider:['mock','openai','qwen','comfyui'],model:[...Object.keys(capabilities.models),...Object.keys(localModels)],quality:['low','medium','high','xhigh','max','auto'],format:[...capabilities.formats,'gif']})){
   if(!allowed.includes(payload.p[key])){warnings.push('未対応の設定 '+key+' を原データに保持しました。');payload.p[key]=defaults[key];}
+ }
+ payload.p=normalizeImageFormat(payload.p);
+ for(const [key,limits] of Object.entries(gifLimits)){
+  const value=payload.p[key];
+  if(value!==undefined&&(!Number.isInteger(value)||value<limits.min||value>limits.max||(key==='frame_duration_ms'&&value%10))){
+   payload.p[key]=limits.default;warnings.push('不正なGIF設定 '+key+' を既定値で表示します。');
+  }
+ }
+ if(loraProblem(payload.p.loras,payload.p.model)){
+  payload.p.loras=[];warnings.push('不正なLoRA設定は原データに保持し、選択を解除しました。');
  }
  const validStroke=s=>s&&Number.isFinite(s.width)&&s.width>0&&Array.isArray(s.points)&&s.points.every(p=>Array.isArray(p)&&p.length===2&&p.every(Number.isFinite))&&(s.color===undefined||validSketchColor(s.color))&&(s.opacity===undefined||(Number.isFinite(s.opacity)&&s.opacity>=0&&s.opacity<=1));
  for(const key of ['strokes','redo']){

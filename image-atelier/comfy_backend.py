@@ -13,10 +13,12 @@ from PIL import Image
 from persistence import atomic_write
 from imaging import mask_image, png
 import sdxl_backend
+import lora
 from local_http import LOCAL_HTTP_TLS_CONTEXT
 
 DEFAULTS={'backend':'comfyui','url':'http://127.0.0.1:8188','diffusion':'','text_encoder':'','vae':'','checkpoint':'','hires_checkpoint':''}
 REQUIRED=('UNETLoader','CLIPLoader','VAELoader','TextEncodeQwenImage21','EmptyLatentImage','KSampler','VAEDecode','SaveImage','LoadImage')
+TURBO_REQUIRED=tuple(name for name in REQUIRED if name!='KSampler')+('RandomNoise','CFGGuider','KSamplerSelect','ManualSigmas','SamplerCustomAdvanced')
 
 def validate_url(value):
     parsed=urlsplit(value)
@@ -65,6 +67,7 @@ def inspect(c,model=DEFAULT_MODEL):
     spec=MODELS[model]
     if spec['family']=='sdxl':return sdxl_backend.inspect(info)
     required=REQUIRED if spec['family']=='qwen' else ('UNETLoader','VAELoader','KSampler','VAEDecode','SaveImage',spec['latent'],'CLIPTextEncode','DualCLIPLoader' if spec['family']=='flux' else 'CLIPLoader')
+    if spec.get('sample_sigmas'):required=TURBO_REQUIRED
     missing=[name for name in required if name not in info]
     def choices(node,key):
         return info.get(node,{}).get('input',{}).get('required',{}).get(key,[[]])[0]
@@ -72,7 +75,7 @@ def inspect(c,model=DEFAULT_MODEL):
     def encoder_files(names):return [name for name in names if not name.replace('\\','/').rsplit('/',1)[-1].lower().startswith('mmproj-')]
     standard_te=encoder_files(choices('CLIPLoader','clip_name'));gguf_te=encoder_files(choices('CLIPLoaderGGUF','clip_name'))
     result={'nodes':list(info),'gguf_text_available':'CLIPLoaderGGUF' in info,'standard_text_encoders':standard_te,'gguf_text_encoders':gguf_te,'missing':missing,'gguf_available':'UnetLoaderGGUF' in info,'gguf_diffusion':gguf,'standard_diffusion':standard,'diffusion':list(dict.fromkeys([*standard,*gguf])),
-            'text_encoder':list(dict.fromkeys([*standard_te,*gguf_te])),'vae':choices('VAELoader','vae_name')}
+            'text_encoder':list(dict.fromkeys([*standard_te,*gguf_te])),'vae':choices('VAELoader','vae_name'),**lora.inspect(info,spec['family'])}
     if spec['family']=='flux':
         result['standard_text_encoders']=choices('DualCLIPLoader','clip_name1')
         result['gguf_text_encoders']=choices('DualCLIPLoaderGGUF','clip_name1')
@@ -89,8 +92,8 @@ def compatible(model,key,name):
     family=MODELS[model]['family']
     if name.startswith('mmproj-'):return False
     if key=='diffusion':
-        if family=='anima':return 'anima' in compact
-        if family=='qwen':return 'qwen' in compact and ('21' in compact or '2.1' in name)
+        if family=='anima':return 'anima' in compact or compact.startswith('novaanimeam')
+        if family=='qwen':return 'qwen' in compact and ('21' in compact or '2.1' in name) and ('turbo' in compact)==bool(MODELS[model].get('sample_sigmas'))
         variant='kontext' if 'Kontext' in model else 'schnell' if 'schnell' in model else 'dev'
         return 'flux' in compact and variant in compact and not any(x in compact for x in ('flux2','fill','canny','depth')) and (variant=='kontext' or 'kontext' not in compact)
     if key=='vae':
@@ -121,6 +124,7 @@ def check(store,model=DEFAULT_MODEL,url=None):
 def validate_models(c,config,p=None):
     model=config.get('model',DEFAULT_MODEL)
     available=inspect(c,model)
+    if p:lora.validate_available(available,p,MODELS[model]['family'])
     if MODELS[model]['family']=='sdxl':return sdxl_backend.validate_models(available,config,p)
     if available['missing']:raise ValueError(model+'対応ComfyUIが必要です。不足ノード: '+', '.join(available['missing']))
     is_gguf=config['diffusion'].lower().endswith('.gguf')
@@ -157,6 +161,18 @@ def workflow(p,config,seed,images,ident):
     for index,name in enumerate(images,1):
         key=str(100+index);graph[key]=node('LoadImage',image=name)
         graph['4']['inputs'][f'images.image_{index}']=[key,0]
+    model_link,_=lora.apply(graph,p.get('loras',[]),['1',0])
+    if spec.get('sample_sigmas'):
+        # Turbo's distilled schedule is independent of ComfyUI's regular schedulers.
+        # The terminal zero makes the nine sigmas describe exactly eight steps.
+        graph.update({
+            '10':node('RandomNoise',noise_seed=seed),
+            '11':node('CFGGuider',model=model_link,positive=['4',0],negative=['4',1],cfg=p['qwen_cfg']),
+            '12':node('KSamplerSelect',sampler_name='euler'),
+            '13':node('ManualSigmas',sigmas=', '.join(str(value) for value in spec['sample_sigmas'])),
+            '6':node('SamplerCustomAdvanced',noise=['10',0],guider=['11',0],sampler=['12',0],sigmas=['13',0],latent_image=['5',0]),
+        })
+    else:graph['6']['inputs']['model']=model_link
     return graph
 
 def standard_workflow(p,config,seed,images,ident,spec):
@@ -179,6 +195,8 @@ def standard_workflow(p,config,seed,images,ident,spec):
     else:
         gguf=config['text_encoder'].lower().endswith('.gguf')
         graph['2']=node('CLIPLoaderGGUF' if gguf else 'CLIPLoader',clip_name=config['text_encoder'],type=spec['clip_type'],**({} if gguf else {'device':'default'}))
+        model_link,_=lora.apply(graph,p.get('loras',[]),['1',0])
+        graph['6']['inputs']['model']=model_link
     for index,name in enumerate(images):graph[str(101+index)]=node('LoadImage',image=name)
     if images:
         # Normalize the source to the explicit output size for img2img/inpaint.

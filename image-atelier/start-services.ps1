@@ -1,9 +1,9 @@
 param([switch]$PreviewOnly)
 $ErrorActionPreference = 'Stop'
 $services = @(
-    @{ Title = 'AssetManagementApp'; Batch = 'D:\CODEX Project\AssetManagementApp\start_app.bat' },
-    @{ Title = 'pixiv-library'; Batch = 'D:\CODEX Project\pixiv-library\pixiv-library-private\run_viewer.bat' },
-    @{ Title = 'obsidian-mcp-server'; Batch = 'D:\CODEX Project\obsidian-mcp-server\obsidian-mcp-server.bat' },
+    @{ Title = 'AssetManagementApp'; Batch = 'D:\Dev\AssetManagementApp\start_app.bat' },
+    @{ Title = 'pixiv-library'; Batch = 'D:\Dev\pixiv-library\pixiv-library-private\run_viewer.bat' },
+    @{ Title = 'obsidian-mcp-server'; Batch = 'D:\Dev\obsidian-mcp-server\obsidian-mcp-server.bat' },
     @{ Title = 'Image Atelier'; Batch = (Join-Path $PSScriptRoot 'start-atelier.bat') },
     @{ Title = 'ComfyUI(Qwen)'; Batch = (Join-Path $PSScriptRoot 'start-qwen.bat') }
 )

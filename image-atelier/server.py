@@ -17,11 +17,13 @@ from fastapi import FastAPI, Request, HTTPException
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
+from json_routes import PrimitiveJSONRoute
 from core import ROOT, CAP, ROLES, Store, Worker, prompt_for, JobConflict, JobNotFound, AssetNotFound
 from persistence import now, safe_id
 from imaging import normalize, png
 from PIL import Image, ImageOps
 from local_config import api_key
+from openai_http import OpenAICertificateError, openai_client
 from upscale_jobs import UpscaleJobs
 from upscale_geometry import plan as upscale_plan
 from output_paths import FIELDS as OUTPUT_FIELDS,category_for_mode,LABELS as OUTPUT_LABELS
@@ -76,6 +78,7 @@ def create_app(data_path=None, run_worker=True, mock_gate=None, port=18791, gpu_
         store.qwen_session.unload()
         if lock_file: lock_file.close()
     app=FastAPI(lifespan=lifespan,docs_url=None,redoc_url=None,openapi_url=None)
+    app.router.route_class=PrimitiveJSONRoute
     app.state.store=store
     app.state.token=token
     app.state.worker=worker
@@ -176,12 +179,14 @@ def create_app(data_path=None, run_worker=True, mock_gate=None, port=18791, gpu_
         key=api_key()
         if not key: raise ValueError('APIキーが未設定です。config.local.jsonを確認してください。')
         try:
-            with httpx.Client(timeout=20,trust_env=False,follow_redirects=False) as client:
-                response=client.get('https://api.openai.com/v1/models',headers={'Authorization':'Bearer '+key})
+            with openai_client(timeout=20, log_dir=store.path, operation='connection_check') as (client, extensions):
+                response=client.get('https://api.openai.com/v1/models',headers={'Authorization':'Bearer '+key},extensions=extensions)
             if response.status_code!=200:
                 raise ValueError(f'接続確認に失敗しました（HTTP {response.status_code}）。認証・権限・利用制限を確認してください。')
             available={item['id'] for item in response.json()['data']}
             return {'authenticated':True,'models':{model:model in available for model in CAP['models']},'message':'認証成功。モデル一覧の確認のみです。画像生成・編集の成功や残高は未確認です。'}
+        except OpenAICertificateError as error:
+            raise ValueError(str(error)) from None
         except (httpx.HTTPError,KeyError,TypeError):
             raise ValueError('接続または応答の確認に失敗しました。ネットワーク設定を確認してください。キーは表示しません。') from None
 
@@ -193,10 +198,14 @@ def create_app(data_path=None, run_worker=True, mock_gate=None, port=18791, gpu_
         return result
 
     @app.get('/api/assets/{ident}/image')
-    def image(ident:str): return FileResponse(store.file(ident),media_type='image/png')
+    def image(ident:str,animation:bool=False):
+        path,extension=store.output_file(ident) if animation else (store.file(ident),'png')
+        return FileResponse(path,media_type=f'image/{extension}')
 
     @app.get('/api/assets/{ident}/download')
-    def download(ident:str): return FileResponse(store.file(ident),media_type='image/png',filename=f'atelier_{ident}.png')
+    def download(ident:str):
+        path,extension=store.output_file(ident)
+        return FileResponse(path,media_type=f'image/{extension}',filename=f'atelier_{ident}.{extension}')
 
     @app.get('/api/assets/{ident}/original')
     def original(ident:str):
