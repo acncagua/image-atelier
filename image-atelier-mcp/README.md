@@ -2,6 +2,14 @@
 
 ChatGPT で会話した内容をもとに、Windows 上の Image Atelier（IA）から GPT Image API を呼び出します。生成・編集・再生成は IA のジョブとして記録され、既存の保存先、利用額集計、予算設定が適用されます。対象は個人用の静止画ワークフローです。
 
+## v0.3.0 の導入
+
+1. [Image Atelier 本体 v0.7.0](https://github.com/acncagua/image-atelier/releases/tag/v0.7.0) とMCPのWindows用ZIPを同じ親フォルダーに展開します。`image-atelier` で本体のセットアップを済ませ、`start.cmd` で起動してください。
+2. Python 3.12 と uv を用意し、`image-atelier-mcp` の `setup.cmd` を実行します。
+3. ChatGPT Webで使う場合は [OpenAI公式のtunnel-client](https://github.com/openai/tunnel-client/releases/latest) を入手し、`bin\tunnel-client.exe` に配置します。[Web版の初回登録手順](#web版の初回登録再構築)に進みます。接続用のIDと認証情報は各自のアカウントで用意します。
+
+ローカル実行対応ホストでは、リリースのローカル用プラグインZIPからも利用できます。ホストが uv と Python 3.12 を実行できる環境で、IAの実APIを有効にしてください。
+
 ## 登録後に実APIで使う
 
 1. IAを別途起動し、実API送信を有効にします。
@@ -22,13 +30,12 @@ v0.2.0では、Web版から接続済みアプリを参照します。旧版で�
 
 ## Web版の初回登録・再構築
 
-作業先は `D:\Dev\CODEX IMAGE UI\image-atelier-mcp` です。以下は初回登録と別のPCで再構築するときの手順です。登録済みのPCでは上の起動手順を使います。
+以下は初回登録と別のPCで再構築するときの手順です。PowerShellを `image-atelier-mcp` フォルダーで開いて実行してください。
 
 1. [OpenAI Platform の Tunnels](https://platform.openai.com/settings/organization/tunnels) で本人専用のトンネルを選択します。Tunnels Read + Use 権限を持つランタイム API キーと、ローカルMCP用のランダムな英数字32文字以上のトークンを用意します。画像生成用のAPIキーはIA側で管理します。
 2. **トンネルの利用者は画像の取得や有料の生成を実行できます。** 関連付けた組織・ワークスペースでトンネルを使える人が本人だけであることを確認し、次のコマンドを実行します。関連付けのIDが変わると次の起動時に停止します。組織内のメンバー変更はIDの照合では検知できないため、共有へ変更する前にこのMCPを停止してください。
 
 ```powershell
-Set-Location -LiteralPath 'D:\Dev\CODEX IMAGE UI\image-atelier-mcp'
 $env:CONTROL_PLANE_TUNNEL_ID = Read-Host '個人用のトンネルID'
 .\start-chatgpt.cmd --bind-personal-tunnel
 .\start-chatgpt.cmd
