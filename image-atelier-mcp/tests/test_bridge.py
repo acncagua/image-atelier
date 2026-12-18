@@ -27,7 +27,7 @@ from atelier import Atelier, AtelierError, check_file_url
 from build_plugin import build
 from ia_mcp import VALIDATORS, http_app, make_server
 from results import PART_BYTES, PREVIEW_BUDGET, result
-from toolspec import VIEW_TYPE, VIEW_URI
+from toolspec import LEGACY_VIEW_URIS, VIEW_TYPE, VIEW_URI
 
 IA = ROOT.parent / "image-atelier"
 IA_PYTHON = IA / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
@@ -203,6 +203,8 @@ class Bridge(Backend):
             view = (await client.read_resource(VIEW_URI)).contents[0]
             self.assertEqual(view.mimeType, VIEW_TYPE)
             self.assertIn("ui/notifications/tool-result", view.text)
+            for old_uri in LEGACY_VIEW_URIS:
+                self.assertEqual((await client.read_resource(old_uri)).contents[0].text, view.text)
             caps = await self.call("ia_get_capabilities")
             self.assertEqual(caps["provider"], "mock")
             self.assertNotIn("token", caps)
@@ -303,6 +305,17 @@ class Bridge(Backend):
             assembled.extend(base64.b64decode(response.meta["imagePart"], validate=True))
         self.assertEqual(assembled, base64.b64decode(raw.content[1].data))
         self.assertEqual(response.meta["sha256"], hashlib.sha256(assembled).hexdigest())
+        # 直接取得の上限を超えても、ボタンで分割取得するための情報は維持する。
+        with patch("results.MAX_ORIGINAL", total - 1):
+            large = await result(ia, job["job_id"], asset_id=ident, original=True, web=True)
+            self.assertEqual(large.structuredContent["outputs"][0]["original_bytes"], total)
+            last_part = await result(ia, job["job_id"], asset_id=ident, image_part=index, web=True)
+            self.assertEqual(base64.b64decode(last_part.meta["imagePart"]), assembled[index * PART_BYTES:])
+        with patch("results.MAX_CHUNKED_ORIGINAL", total - 1):
+            oversized = await result(ia, job["job_id"], asset_id=ident, web=True)
+            self.assertNotIn("original_bytes", oversized.structuredContent["outputs"][0])
+            with self.assertRaises(AtelierError):
+                await result(ia, job["job_id"], asset_id=ident, image_part=0, web=True)
         with self.assertRaises(AtelierError):
             await result(ia, job["job_id"], asset_id=image["id"], image_part=0, web=True)
         with self.assertRaises(AtelierError):

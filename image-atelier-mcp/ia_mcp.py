@@ -25,7 +25,7 @@ from starlette.routing import Route
 from atelier import Atelier, AtelierError
 from history import History
 from results import result
-from toolspec import INSTRUCTIONS, LEGACY_VIEW_URI, TOOLS, VIEW_TYPE, VIEW_URI
+from toolspec import INSTRUCTIONS, LEGACY_VIEW_URIS, TOOLS, VIEW_TYPE, VIEW_URI
 
 ROOT = Path(__file__).resolve().parent
 UI_META = {"ui": {"prefersBorder": True, "csp": {"connectDomains": [], "resourceDomains": []}}}
@@ -58,7 +58,7 @@ async def dispatch(ia, name, args, *, web=False):
 
 
 def make_server(ia_port, live, *, web=False, history_dir=None):
-    server = Server("image-atelier-mcp", version="0.3.0", instructions=INSTRUCTIONS)
+    server = Server("image-atelier-mcp", version="0.3.1", instructions=INSTRUCTIONS)
     if history_dir is None:
         history_dir = Path(os.environ.get("PLUGIN_DATA") or ROOT) / ".job-links"
     base = f"http://127.0.0.1:{ia_port}/api/"
@@ -73,7 +73,7 @@ def make_server(ia_port, live, *, web=False, history_dir=None):
 
     @server.read_resource()
     async def read_resource(uri):
-        if str(uri) not in (VIEW_URI, LEGACY_VIEW_URI):
+        if str(uri) not in (VIEW_URI, *LEGACY_VIEW_URIS):
             raise ValueError("未登録のリソースです。")
         html = (ROOT / "preview.html").read_text(encoding="utf-8")
         return [ReadResourceContents(html, VIEW_TYPE, UI_META)]

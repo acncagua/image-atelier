@@ -11,6 +11,8 @@ from atelier import AtelierError, REPLAY_KEYS, summary
 
 # 原寸は明示指定された1枚だけ。プレビューは会話とウィジェットの両方に載るので合計で制限する。
 MAX_ORIGINAL = 5_000_000
+# 4K PNGも小分けで取得できるよう、分割取得は1回の応答とは別の上限を使う。
+MAX_CHUNKED_ORIGINAL = 40 * 1024 * 1024
 PREVIEW_BUDGET = 128 * 1024
 # base64化後も1回あたり1MiBに収め、Web側の往復を減らす。
 PART_BYTES = 704 * 1024
@@ -51,10 +53,10 @@ async def original_part(ia, job, asset_id, index):
     if not output or job["status"] not in ("completed", "local_error"):
         raise AtelierError("取得対象の出力画像がありません。")
     offset = index * PART_BYTES
-    if offset >= MAX_ORIGINAL:
+    if offset >= MAX_CHUNKED_ORIGINAL:
         raise AtelierError("原寸画像の指定範囲が上限を超えています。")
     part, total = await ia.original_range(asset_id, offset, PART_BYTES)
-    if total > MAX_ORIGINAL:
+    if total > MAX_CHUNKED_ORIGINAL:
         raise AtelierError("原寸画像が転送上限を超えています。IAの履歴から取得してください。")
     return types.CallToolResult(
         content=[types.TextContent(type="text", text="原寸画像を読み込んでいます。")],
@@ -98,7 +100,7 @@ async def result(ia, job_id, asset_id=None, original=False, *, web=False, inspec
         encoded = base64.b64encode(preview).decode("ascii")
         previews.append({"id": item["id"], "src": f"data:{preview_mime};base64,{encoded}"})
         item["mime_type"] = mime
-        if len(raw) <= MAX_ORIGINAL:
+        if len(raw) <= MAX_CHUNKED_ORIGINAL:
             item["original_bytes"] = len(raw)
         if web:
             # 表示用画像は _meta のみに載せる。視覚的な分析時のみ縮小画像を会話にも渡す。
@@ -118,6 +120,6 @@ async def result(ia, job_id, asset_id=None, original=False, *, web=False, inspec
         data["display_ids"] = [item["id"] for item in selected]
         data["display_hint"] = (
             "完成画像は表示欄で確認できます。ファイルを作成せず、添付リンクを記載しないでください。"
-            "原寸は回答完了後に「原寸を開く」から、またはIAの履歴から確認できます。"
+            "回答完了後に「原寸を開く」「原寸を保存」「共有」を利用できます。初回は準備後にもう一度タップします。"
         )
     return reply(data, images, previews)

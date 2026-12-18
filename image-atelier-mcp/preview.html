@@ -13,7 +13,7 @@
   [hidden] { display:none !important }
   body { margin:0; color:var(--ink); background:var(--bg); font:14px/1.5 system-ui,"Yu Gothic UI",sans-serif; }
   figure { margin:0; background:var(--mat); position:relative }
-  #picture { display:block; margin:auto; width:100%; height:auto; max-height:490px; object-fit:contain }
+  #picture { display:block; margin:auto; width:100%; height:auto; max-height:490px; object-fit:contain; -webkit-touch-callout:default }
   figure.full { overflow:auto; max-height:490px; overscroll-behavior:contain }
   figure.full #picture { width:auto; max-height:none; max-width:none }
   button { font:inherit; color:inherit; cursor:pointer; padding:0; border:1px solid var(--edge); border-radius:50%;
@@ -26,13 +26,24 @@
   header { justify-content:space-between; padding:12px 16px }
   strong { font-size:15px; font-weight:600 }
   #info, #message { font-size:12px; color:var(--sub) }
-  #actions { display:flex; flex-wrap:wrap; gap:8px; padding:0 16px }
-  #retry, #actions button { width:auto; height:auto; padding:6px 12px; border-radius:8px; margin-bottom:12px; font-size:13px }
-  #retry { margin-left:16px }
+  #actions { display:flex; flex-wrap:wrap; gap:8px; padding:0 16px 12px }
+  #retry, #actions button, #external { width:auto; height:auto; min-height:44px; padding:7px 13px; border-radius:10px;
+      font-size:14px; font-weight:500; touch-action:manipulation }
+  #save { color:var(--bg); background:var(--ink); border-color:var(--ink) }
+  #save:hover { opacity:.88 }
+  #export-note { margin:0; padding:0 16px 12px; font-size:13px; overflow-wrap:anywhere }
+  #external { margin:0 16px 12px }
+  #retry { margin:0 0 12px 16px }
   button:disabled { cursor:wait; opacity:.6 }
   #message { margin:0; padding:10px 16px; overflow-wrap:anywhere }
   summary { cursor:pointer; font-weight:500; padding:10px 16px; border-top:1px solid var(--edge) }
   #prompt { padding:0 16px 14px; white-space:pre-wrap; overflow-wrap:anywhere; max-height:195px; overflow:auto; font-size:13px }
+  @media(max-width:515px) {
+    #actions { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); padding-inline:12px }
+    #actions button { padding-inline:5px }
+    #actions:has(#compare[hidden]) #original { grid-column:1/-1 }
+    nav button { width:40px; height:44px; border-radius:12px }
+  }
   @media(max-width:385px) { header { padding:10px; gap:6px } nav { gap:5px } strong { font-size:14px } }
 </style>
 </head>
@@ -47,10 +58,14 @@
       <button id="next" aria-label="次の画像">›</button>
     </nav>
   </header>
-  <div id="actions">
+  <div id="actions" hidden>
+    <button id="save" type="button">原寸を保存</button>
+    <button id="share" type="button">共有</button>
     <button id="original" hidden>原寸を開く</button>
     <button id="compare" hidden>合成前を見る</button>
   </div>
+  <p id="export-note" role="status" hidden></p>
+  <button id="external" type="button" hidden>ChatGPT経由で開く</button>
   <p id="message" role="status">プレビューを準備しています。画像はIAの履歴からも確認できます。</p>
   <button id="retry" hidden>保存済み画像を再取得</button>
   <details hidden><summary>送信したプロンプト</summary><div id="prompt"></div></details>
@@ -64,7 +79,12 @@
   const retry = select("#retry");
   const compare = select("#compare");
   const original = select("#original");
+  const save = select("#save");
+  const share = select("#share");
+  const note = select("#export-note");
+  const external = select("#external");
   const picture = select("#picture");
+  const extensions = new Map([["image/png","png"], ["image/jpeg","jpg"], ["image/webp","webp"]]);
   let fullImage = null;
   let zoomed = false;
   let input = {};
@@ -72,9 +92,15 @@
   let pending;
   let timer;
   let hostReady = false;
+  let capabilities = {};
   const jobId = () => data.job_id || input.job_id;
   function busy(value) {
-    for (const button of document.querySelectorAll("nav button, #actions button")) button.disabled = value;
+    for (const button of document.querySelectorAll("nav button, #actions button, #external")) button.disabled = value;
+  }
+  function notice(text = "") {
+    note.textContent = text;
+    note.hidden = !text;
+    external.hidden = true;
   }
   function loading(text = "画像を読み込んでいます…") {
     clearTimeout(timer);
@@ -109,6 +135,7 @@
   }
   function requestPreview(assetId, alternate = false) {
     if (!jobId() || pending) return;
+    notice();
     const args = {job_id:jobId()};
     if (assetId) args.asset_id = assetId;
     fetchResult(args, {alternate, index:current});
@@ -137,17 +164,29 @@
       if (pending !== request) return;
       const hash = Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2,"0")).join("");
       if (hash !== file.hash) throw new Error();
+      const name = "IA-" + file.item.id + "." + extensions.get(file.item.mime_type);
+      const originalFile = new File([file.bytes], name, {type:file.item.mime_type});
       const reader = new FileReader();
-      reader.onerror = () => failed("原寸画像の読み込みに失敗しました。");
+      reader.onerror = () => {
+        if (pending === request) failed("原寸画像の読み込みに失敗しました。");
+      };
       reader.onload = () => {
         if (pending !== request) return;
+        clearTimeout(timer);
         pending = null;
-        fullImage = {id:file.item.id, src:reader.result};
-        zoomed = true;
+        fullImage = {id:file.item.id, src:reader.result, file:originalFile};
         busy(false);
-        show(0);
+        message.hidden = true;
+        if (file.action === original) {
+          zoomed = true;
+          show(0);
+        } else {
+          // iOSでは通信中にタップの有効時間が切れるため、次の操作で共有画面を開く。
+          notice("原寸の準備ができました。「" + file.action.textContent + "」をもう一度タップしてください。");
+          file.action.focus({preventScroll:true});
+        }
       };
-      reader.readAsDataURL(new Blob([file.bytes], {type:file.item.mime_type}));
+      reader.readAsDataURL(originalFile);
     } catch {
       failed("保存画像の照合に失敗しました。「原寸を開く」で再取得できます。");
     }
@@ -183,12 +222,19 @@
     if (fullImage?.id !== item.id) {
       fullImage = null;
       zoomed = false;
+      notice();
     }
     select("figure").classList.toggle("full", zoomed);
     original.textContent = zoomed ? "全体を表示" : "原寸を開く";
-    original.hidden = !item.original_bytes;
+    const transferable = Number.isSafeInteger(item.original_bytes) && item.original_bytes > 0 &&
+      item.original_bytes <= 40 * 1024 * 1024 && extensions.has(item.mime_type);
+    original.hidden = save.hidden = share.hidden = !transferable;
+    select("#actions").hidden = !transferable && !item.alternate_id;
+    if (!transferable) notice("この画像の原寸はIAの履歴から取得できます。");
     picture.alt = "生成結果 " + (current + 1) + "枚目";
-    picture.src = zoomed ? fullImage.src : item.src;
+    const src = zoomed ? fullImage.src : item.src;
+    if (picture.getAttribute("src") !== src) picture.src = src;
+    else if (picture.complete && picture.naturalWidth) picture.onload();
     const label = item.kind === "composite" ? "局所合成" :
       item.alternate_id ? "合成前" : item.mime_type?.split("/")[1]?.toUpperCase();
     compare.hidden = !item.alternate_id;
@@ -227,6 +273,9 @@
     select("#prompt").textContent = data.settings?.prompt || "";
     select("details").hidden = !data.settings?.prompt;
     if (!items.length) {
+      select("#actions").hidden = true;
+      fullImage = null;
+      notice();
       compare.hidden = true;
       failed(data.status === "completed" ? "画像データを受信できませんでした。" : data.message || "結果を取得できませんでした。");
       return;
@@ -247,16 +296,144 @@
   };
   retry.onclick = () => requestPreview(input.asset_id);
   compare.onclick = () => requestPreview(items[current]?.alternate_id, true);
-  original.onclick = () => {
-    if (pending) return;
-    if (fullImage) {
-      zoomed = !zoomed;
-      return show(0);
+  function canShareFile(file) {
+    try {
+      return typeof navigator.share === "function" &&
+        (!navigator.canShare || navigator.canShare({files:[file]}));
+    } catch {
+      return false;
     }
-    const item = items[current];
-    if (!item?.original_bytes || item.original_bytes > 5000000) return;
-    readPart({item, bytes:new Uint8Array(item.original_bytes), offset:0, index:0});
+  }
+  function offerOriginal(action) {
+    if (!fullImage) return;
+    zoomed = true;
+    show(0);
+    const host = window.openai;
+    const canOpen = host?.uploadFile && host?.getFileDownloadUrl && (host?.openExternal || capabilities.openLinks);
+    const guide = action === share
+      ? "原寸画像を長押しして「共有」を選んでください。"
+      : "原寸画像を長押しして「写真に保存」を選んでください。PCでは右クリックで保存できます。";
+    notice(guide + (canOpen ? " メニューが出ない場合は、下のボタンで原寸画像をChatGPTにアップロードして開けます。" : ""));
+    external.textContent = fullImage.link ? "原寸ファイルを開く" : "ChatGPT経由で開く";
+    external.hidden = !canOpen;
+  }
+  function finishExport() {
+    clearTimeout(timer);
+    pending = null;
+    busy(false);
+  }
+  async function shareFile(image, action) {
+    const request = {action};
+    pending = request;
+    busy(true);
+    try {
+      if (action === save) notice("共有メニューで「画像を保存」または「ファイルに保存」を選んでください。");
+      await navigator.share({files:[image.file]});
+      if (pending === request) notice();
+    } catch (error) {
+      if (pending !== request) return;
+      if (error.name === "AbortError") notice("操作をキャンセルしました。");
+      else {
+        finishExport();
+        offerOriginal(action);
+      }
+    } finally {
+      if (pending === request) finishExport();
+    }
+  }
+  function hostRequest(method, params, action) {
+    const id = nextId++;
+    pending = {id, method, action};
+    busy(true);
+    timer = setTimeout(() => {
+      if (pending?.id !== id) return;
+      finishExport();
+      offerOriginal(action);
+    }, 60000);
+    window.parent.postMessage({jsonrpc:"2.0", id, method, params}, "*");
+  }
+  function exportOriginal(action) {
+    const image = fullImage;
+    const native = canShareFile(image.file);
+    if (native && (action === share || navigator.maxTouchPoints > 0)) {
+      return shareFile(image, action);
+    }
+    if (action === save && capabilities.downloadFile) {
+      const resource = {uri:"file:///" + image.file.name, mimeType:image.file.type,
+        blob:image.src.slice(image.src.indexOf(",") + 1)};
+      return hostRequest("ui/download-file", {contents:[{type:"resource", resource}]}, action);
+    }
+    if (action === save && window.top === window) {
+      const link = document.createElement("a");
+      link.download = image.file.name;
+      link.href = image.src;
+      link.click();
+      return;
+    }
+    if (native) return shareFile(image, action);
+    offerOriginal(action);
+  }
+  // 埋め込み先が直接保存を制限する場合のみ、明示操作でChatGPTの一時ファイルを作る。
+  external.onclick = async () => {
+    if (pending || !fullImage) return;
+    const image = fullImage;
+    const host = window.openai;
+    if (image.link) {
+      const href = image.link;
+      image.link = null;
+      external.textContent = "ChatGPT経由で開く";
+      notice("開いた画像の共有メニューから保存・共有してください。");
+      if (host?.openExternal) {
+        try { await host.openExternal({href, redirectUrl:false}); }
+        catch { if (image === fullImage) offerOriginal(save); }
+      } else {
+        hostRequest("ui/open-link", {url:href}, save);
+      }
+      return;
+    }
+    const request = {action:external};
+    pending = request;
+    busy(true);
+    notice("ChatGPTで原寸ファイルを準備しています…");
+    timer = setTimeout(() => {
+      if (pending !== request) return;
+      finishExport();
+      offerOriginal(save);
+    }, 60000);
+    try {
+      const {fileId} = await host.uploadFile(image.file, {library:false});
+      if (pending !== request) return;
+      const {downloadUrl} = await host.getFileDownloadUrl({fileId});
+      if (pending !== request) return;
+      const url = new URL(downloadUrl);
+      if (url.protocol !== "https:" || url.username || url.password) throw new Error();
+      image.link = url.href;
+      notice("原寸ファイルを開き、端末の共有メニューから保存・共有してください。");
+      external.textContent = "原寸ファイルを開く";
+      external.hidden = false;
+    } catch {
+      if (pending === request) {
+        notice("原寸ファイルを準備できませんでした。原寸画像を長押しするか、IAの履歴から保存してください。");
+        external.hidden = false;
+      }
+    } finally {
+      if (pending === request) finishExport();
+    }
   };
+  function useOriginal(action) {
+    const item = items[current];
+    if (pending || !item || action.hidden) return;
+    notice();
+    if (fullImage?.id !== item.id) {
+      readPart({item, action, bytes:new Uint8Array(item.original_bytes), offset:0, index:0});
+    } else if (action === original) {
+      zoomed = !zoomed;
+      show(0);
+    } else {
+      exportOriginal(action);
+    }
+  }
+  for (const button of [original, save, share]) button.onclick = () => useOriginal(button);
   select("#back").onclick = () => show(-1);
   select("#next").onclick = () => show(1);
   document.addEventListener("keydown", event => {
@@ -278,22 +455,34 @@
     const message = event.data;
     if (message.id === 1 && message.result) {
       hostReady = true;
+      capabilities = message.result.hostCapabilities || {};
       window.parent.postMessage({jsonrpc:"2.0", method:"ui/notifications/initialized"}, "*");
       new ResizeObserver(resize).observe(select("main"));
     }
     if (message.method === "ui/notifications/tool-input") input = message.params?.arguments || {};
-    if (pending && message.id === pending.id) received(message.id, message.result);
+    if (pending?.id && message.id === pending.id) {
+      if (pending.method) {
+        const {method, action} = pending;
+        finishExport();
+        if (message.error || message.result?.isError) offerOriginal(action);
+        else if (method === "ui/download-file") notice("端末のダウンロード先を確認してください。");
+      } else {
+        received(message.id, message.result);
+      }
+    }
     if (message.method === "ui/notifications/tool-result") render(message.params);
     if (message.method === "ui/notifications/tool-cancelled") failed("画像の取得が中断されました。");
     if (message.method === "ui/resource-teardown") {
       clearTimeout(timer);
+      pending = null;
+      fullImage = null;
       window.parent.postMessage({jsonrpc:"2.0", id:message.id, result:{}}, "*");
     }
   });
   loading();
   fromHost();
   window.parent.postMessage({jsonrpc:"2.0", id:1, method:"ui/initialize", params:{
-    protocolVersion:"2026-01-26", appInfo:{name:"image-atelier-preview", version:"0.2.2"}, appCapabilities:{}
+    protocolVersion:"2026-01-26", appInfo:{name:"image-atelier-preview", version:"0.3.1"}, appCapabilities:{}
   }}, "*");
 </script>
 </body>

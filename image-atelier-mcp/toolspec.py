@@ -2,8 +2,8 @@
 
 from mcp import types
 
-VIEW_URI = "ui://image-atelier/preview-v2.html"
-LEGACY_VIEW_URI = "ui://image-atelier/preview-v1.html"
+VIEW_URI = "ui://image-atelier/preview-v3.html"
+LEGACY_VIEW_URIS = ("ui://image-atelier/preview-v1.html", "ui://image-atelier/preview-v2.html")
 VIEW_TYPE = "text/html;profile=mcp-app"
 INSTRUCTIONS = (
     "Image Atelier（IA）で生成・編集する。『前の画像』のIDが不明なら ia_get_history でこの会話だけを検索。"
@@ -126,7 +126,7 @@ TOOLS = [
     tool("ia_get_status", "進捗を確認", "IAのジョブ状態を取得。処理中は最大20秒待機できる。結果不明時の自動再送は禁止。",
          obj({"job_id": ID, "wait_seconds": integer(0, 20, "終了まで待機する秒数の上限。既定は0。")}, ("job_id",))),
     tool("ia_get_result", "生成画像を表示",
-         "保存済みの完成画像を表示。通常はjob_idだけ指定。Webではプレビュー内で原寸も開けます。添付リンクの作成は不要。",
+         "保存済みの完成画像を表示。通常はjob_idだけ指定。表示欄の「原寸を保存」「共有」で元ファイルを扱えます。添付リンクの作成は不要。",
          obj({"job_id": ID, "asset_id": {**ID, "description": "特定の1枚だけを取得。局所合成後はcompositeが完成版。"},
               "original": {"type": "boolean", "description": "直接接続用の原寸取得。Webでは表示欄から原寸を読み込む。"},
               "inspect_image": {"type": "boolean", "description": "画像の視覚的な分析を依頼された時だけtrue。表示だけなら省略。"},
