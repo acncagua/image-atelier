@@ -35,8 +35,7 @@ class HistoryTests(unittest.IsolatedAsyncioTestCase):
     async def job(self, key, missing_ok=False):
         return self.jobs.get(key)
 
-    async def api(self, path):
-        self.assertEqual(path, "jobs")
+    async def history_jobs(self):
         return list(reversed(self.jobs.values()))
 
     async def test_limits_filters_and_unassigned(self):

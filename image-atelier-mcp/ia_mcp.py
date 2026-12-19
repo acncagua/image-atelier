@@ -22,6 +22,7 @@ from starlette.applications import Starlette
 from starlette.responses import PlainTextResponse
 from starlette.routing import Route
 
+import upscale
 from atelier import Atelier, AtelierError
 from history import History
 from results import result
@@ -38,7 +39,10 @@ def failure(text):
 
 async def dispatch(ia, name, args, *, web=False):
     if name == "ia_get_capabilities":
-        return {**await ia.capabilities(), "chat_identified": bool(ia.history.chat)}
+        return {**await ia.capabilities(), "chat_identified": bool(ia.history.chat),
+                "upscale": await upscale.capabilities(ia)}
+    if name == "ia_upscale":
+        return await upscale.submit(ia, args)
     if name == "ia_get_history":
         return await ia.history.get(ia, **args)
     if name == "ia_get_status":
@@ -58,7 +62,7 @@ async def dispatch(ia, name, args, *, web=False):
 
 
 def make_server(ia_port, live, *, web=False, history_dir=None):
-    server = Server("image-atelier-mcp", version="0.3.1", instructions=INSTRUCTIONS)
+    server = Server("image-atelier-mcp", version="0.4.0", instructions=INSTRUCTIONS)
     if history_dir is None:
         history_dir = Path(os.environ.get("PLUGIN_DATA") or ROOT) / ".job-links"
     base = f"http://127.0.0.1:{ia_port}/api/"

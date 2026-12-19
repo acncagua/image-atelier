@@ -194,7 +194,9 @@ class Bridge(Backend):
             self.client = client
             await client.initialize()
             listed = (await client.list_tools()).tools
-            self.assertEqual(len(listed), 8)
+            self.assertEqual(len(listed), 9)
+            upscale = next(t for t in listed if t.name == "ia_upscale")
+            self.assertEqual(upscale.meta["openai/fileParams"], ["source"])
             self.assertEqual({t.name for t in listed}, set(VALIDATORS))
             for tool in listed:
                 self.assertEqual(tool.annotations.readOnlyHint, tool.name.startswith("ia_get_"))
@@ -231,6 +233,10 @@ class Bridge(Backend):
             await self.gate(True)
             done = await self.call("ia_get_status", job_id=job, wait_seconds=10)
             self.assertEqual(done["status"], "completed")
+            ambiguous = await client.call_tool("ia_upscale", {"source_job_id": job})
+            self.assertTrue(ambiguous.isError)
+            self.assertIn("複数", ambiguous.content[0].text)
+            self.assertEqual((await self.http.get("upscale/jobs")).json(), [])
             response = await client.call_tool("ia_get_result", {"job_id": job})
             self.assertEqual(response.structuredContent["settings"]["prompt"], PROMPT)
             self.assertEqual(len(response.meta["previews"]), 2)
@@ -364,7 +370,7 @@ class Bridge(Backend):
             async with streamable_http_client(url, http_client=http) as (r, w, _), ClientSession(r, w) as client:
                 self.client = client
                 await client.initialize()
-                self.assertEqual(len((await client.list_tools()).tools), 8)
+                self.assertEqual(len((await client.list_tools()).tools), 9)
                 self.assertTrue((await self.call("ia_get_capabilities"))["ready"])
                 await self.gate(True)
                 job = await self.call("ia_generate", **BASE)
@@ -387,6 +393,7 @@ class InputTests(unittest.TestCase):
             directory = Path(folder)
             with ZipFile(build(output_dir=directory)) as archive:
                 self.assertIn("ia_mcp.py", archive.namelist())
+                self.assertIn("upscale.py", archive.namelist())
                 self.assertIn("preview.html", archive.namelist())
             tunnel_id = "tunnel_" + "0" * 32
             with ZipFile(build(tunnel_id=tunnel_id, output_dir=directory)) as archive:

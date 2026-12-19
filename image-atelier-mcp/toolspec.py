@@ -10,8 +10,10 @@ INSTRUCTIONS = (
     "他の会話やIA全体の最新作に自動で切り替えない。候補が曖昧なら画像を確認してユーザーに選んでもらう。"
     "ia_get_capabilities で設定を確認。会話の確定事項と資料の役割を prompt にまとめ、"
     "新規は ia_generate、元絵の修正は ia_edit、元の条件で再生成は ia_regenerate。"
+    "今の絵を保った拡大・高解像度化には ia_upscale を使う。ローカルSwinIRの準備状態は upscale.ready で確認。"
+    "有料の再生成へ自動で切り替えない。"
     "実行ごとに固有の request_id を使い、通信再試行時だけ同じIDを維持する。ia_get_status で完了を確認後、"
-    "生成・編集結果は ia_get_result(job_id, inspect_image=true) の完成画像を実際に見て点検。"
+    "生成・編集・拡大結果は ia_get_result(job_id, inspect_image=true) の完成画像を実際に見て点検。"
     "表示だけなら job_id だけを渡す。追加の有料修正はユーザーの許可範囲内だけ。unknown 時は再送禁止。"
     "mock は試験画像と明示する。"
 )
@@ -92,6 +94,21 @@ EDIT = {
     "feather": {"type": "number", "minimum": 0, "maximum": 100,
                 "description": "局所合成時のマスク境界のぼかし幅。"},
 }
+UPSCALE = {
+    "source_id": {**ID, "description": "拡大元のIA画像ID。通常は完成版のdisplay_idsから1枚選ぶ。"},
+    "source_job_id": {**ID, "description": "完成画像が1枚だけの元ジョブID。複数枚ならsource_idで選ぶ。"},
+    "source": {**FILE, "description": "Chatの添付画像を1枚だけ拡大。"},
+    "factor": {"type": "number", "exclusiveMinimum": 1, "maximum": 4,
+               "description": "倍率。寸法指定と併用不可。両方省略時は2倍。"},
+    "width": integer(1, 8192, "拡大後の幅。高さと組で指定。"),
+    "height": integer(1, 8192, "拡大後の高さ。幅と組で指定。"),
+    "fit": {"type": "string", "enum": ["pad", "crop", "stretch"],
+            "description": "寸法指定時の比率調整。既定padは透明余白、cropは中央切り抜き、stretchは変形。"},
+    "tile": {**integer(32, 512, "処理タイルの辺。8の倍数。既定192。"), "multipleOf": 8},
+    "overlap": integer(0, 511, "タイルの重なり。tile未満。既定8。"),
+    "request_id": REQUEST["request_id"],
+    "allow_other_chat": REQUEST["allow_other_chat"],
+}
 
 
 def tool(name, title, description, schema, *, write=False, files=(), view=False):
@@ -110,10 +127,10 @@ def tool(name, title, description, schema, *, write=False, files=(), view=False)
 
 
 TOOLS = [
-    tool("ia_get_capabilities", "IAの設定を確認", "利用可能なGPT Imageの設定、解像度制限、接続状態と実行モードを取得。",
+    tool("ia_get_capabilities", "IAの設定を確認", "GPT Imageの設定、接続状態、ローカルSwinIRの準備状態と寸法制限を取得。",
          obj({})),
     tool("ia_get_history", "このチャットの画像履歴を確認",
-         "前回の画像・修正元・別の版を探す。通常は引数なしで同じチャットの完了済みGPT Image静止画を新しい順に取得。"
+         "前回の画像・修正元・別の版を探す。通常は引数なしで同じチャットのGPT Image完成画像と拡大結果を新しい順に取得。"
          "起点指定で親子関係を追跡。見つからないときは他チャットの画像を推測せず、対象を確認する。",
          obj(HISTORY)),
     tool("ia_generate", "イラストを生成", "IAで新規生成。参照画像も指定可能。実APIでは課金される。job_idを返す。",
@@ -123,7 +140,11 @@ TOOLS = [
     tool("ia_regenerate", "条件を復元して再生成",
          "以前の入力・プロンプト・設定を復元し指定項目だけ変更。出力画像の修正にはia_editを使う。実APIでは課金される。",
          obj({"source_job_id": ID, **REQUEST}, ("source_job_id",)), write=True),
-    tool("ia_get_status", "進捗を確認", "IAのジョブ状態を取得。処理中は最大20秒待機できる。結果不明時の自動再送は禁止。",
+    tool("ia_upscale", "画像をアップスケール",
+         "元絵をローカルGPUのSwinIRで拡大して別のPNGに保存。API料金なし。source_id、source_job_id、sourceのいずれか1つ。"
+         "倍率（既定2倍）または幅と高さを指定。返されたjob_idでia_get_status、ia_get_resultを使う。",
+         obj(UPSCALE), write=True, files=("source",)),
+    tool("ia_get_status", "進捗を確認", "生成・拡大ジョブの状態を取得。処理中は最大20秒待機できる。結果不明時の自動再送は禁止。",
          obj({"job_id": ID, "wait_seconds": integer(0, 20, "終了まで待機する秒数の上限。既定は0。")}, ("job_id",))),
     tool("ia_get_result", "生成画像を表示",
          "保存済みの完成画像を表示。通常はjob_idだけ指定。表示欄の「原寸を保存」「共有」で元ファイルを扱えます。添付リンクの作成は不要。",
@@ -132,6 +153,6 @@ TOOLS = [
               "inspect_image": {"type": "boolean", "description": "画像の視覚的な分析を依頼された時だけtrue。表示だけなら省略。"},
               "image_part": integer(0, 127, "原寸表示ボタンの内部取得用。会話から指定しない。")},
              ("job_id",)), view=True),
-    tool("ia_cancel", "待機ジョブを取り消す", "指定した待機中のジョブを取り消す。送信開始後は取消不可。",
+    tool("ia_cancel", "ジョブを取り消す", "生成は送信前の待機中のみ。ローカル拡大は実行中も取消要求が可能。can_cancelを参照。",
          obj({"job_id": ID}, ("job_id",)), write=True),
 ]

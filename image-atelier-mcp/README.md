@@ -2,7 +2,7 @@
 
 ChatGPT で会話した内容をもとに、Windows 上の Image Atelier（IA）から GPT Image API を呼び出します。生成・編集・再生成は IA のジョブとして記録され、既存の保存先、利用額集計、予算設定が適用されます。対象は個人用の静止画ワークフローです。
 
-## v0.3.1 の導入
+## v0.4.0 の導入
 
 1. [Image Atelier 本体 v0.7.0](https://github.com/acncagua/image-atelier/releases/tag/v0.7.0) とMCPのWindows用ZIPを同じ親フォルダーに展開します。`image-atelier` で本体のセットアップを済ませ、`start.cmd` で起動してください。
 2. Python 3.12 と uv を用意し、`image-atelier-mcp` の `setup.cmd` を実行します。
@@ -16,7 +16,7 @@ ChatGPT で会話した内容をもとに、Windows 上の Image Atelier（IA）
 2. [start-live.bat](start-live.bat) をダブルクリックします。MCPと接続用トンネルが起動します。接続中は端末を開いておきます。終了するときはその端末で Ctrl+C を押します。
 3. ChatGPTの新しい会話で `@Image Atelier` を選びます。接続だけを試す場合は「ia_get_capabilities で provider と ready だけ確認して」と依頼します。`openai` と `true` なら実APIを使う準備ができています。生成・編集・再生成にはAPI料金が発生します。
 
-**Image Atelier** と **Image Atelier Web** は同じ個人用MCPの8ツールを利用します。両方に画像の指示文作成、修正履歴の追跡、生成後の視覚確認を行うSkillを登録しています。
+**Image Atelier** と **Image Atelier Web** は同じ個人用MCPの9ツールを利用します。両方に画像の指示文作成、アップスケール、修正履歴の追跡、生成後の視覚確認を行うSkillを登録しています。
 
 v0.2.0では、Web版から接続済みアプリを参照します。旧版で作った `dist\image-atelier-mcp-chatgpt.zip` はトンネルIDの移行に使えます。個人用の登録が完了すると、起動時には `personal-tunnel.local.json` に記録されたIDと現在の関連付けを照合します。
 
@@ -59,6 +59,8 @@ $env:CONTROL_PLANE_TUNNEL_ID = Read-Host '個人用のトンネルID'
 - 「@Image Atelier 今まで決めた主人公と街並みで、夕暮れの一枚絵を2048×1152、高画質で生成して」
 - 「@Image Atelier 1枚目のコートだけを添付画像の赤いものに替えて。顔と構図は維持」
 - 「@Image Atelier 前回と同じ入力で解像度だけ3840×2160にして再生成」
+- 「@Image Atelier さっきの完成版を描き直さずに2倍にアップスケールして、結果を表示して」
+- 「@Image Atelier 添付画像を3840×2160に拡大して。縦横比を保ち、足りない部分は透明にして」
 - 「@Image Atelier 今の画像を作るのに使ったプロンプトを表示して」
 - 「@Image Atelier このチャットで作った直近5件をサムネイル付きで見せて」
 - 「@Image Atelier 今の絵から2回前の修正版を見せて。その版から分岐した案も探して」
@@ -66,9 +68,20 @@ $env:CONTROL_PLANE_TUNNEL_ID = Read-Host '個人用のトンネルID'
 
 [ia-prompt Skill](skills/ia-prompt/SKILL.md) が採用された条件を会話から組み立てます。IA は受け取った `prompt` をそのまま API に渡します。ChatGPT 標準の画像生成が内部で使うプロンプト・設定は取得できません。入力条件をそろえても同一の絵が再現される保証はありません。
 
+## ローカルでアップスケールする
+
+`ia_upscale` はIAのSwinIRをこのPCのGPUで実行します。元画像を残し、拡大後のPNGをIAの「アップスケール」履歴と設定した保存先に出力します。拡大処理に画像生成APIの料金はかかりません。生成や編集を別途依頼した場合は、その分の料金がかかります。
+
+1. IAの[ローカルSwinIR](../image-atelier/docs/SWINIR.md)を設定します。`ia_get_capabilities` の `upscale.ready` はモデルと専用Pythonの存在、GPUワーカーのエラー有無を示します。実際のGPU動作はIAの「GPU・モデルを診断」で確認できます。
+2. `source_id`（画像ID）、`source_job_id`（完成版が1枚のジョブID）、`source`（ChatGPTの添付）のどれか1つを指定します。複数枚の場合は `display_ids` から選んだ1枚の画像IDを使います。
+3. `factor` は1倍超〜4倍の小数に対応し、既定は2倍です。1920×1088の2倍は3840×2176になります。幅と高さを指定する場合は倍率を省きます。比率が違う場合は `fit` で透明余白（既定の `pad`）、中央切り抜き（`crop`）、変形（`stretch`）を選べます。
+4. 返された拡大ジョブの `job_id` で `ia_get_status` を確認します。処理中は `progress.done` と `progress.total` がタイル数を示します。完了後は `ia_get_result` でプレビューと原寸保存を利用できます。保存先への書き出しだけが失敗した場合は、再推論せずIAの「保存を再試行」を使います。
+
+入力は各辺2048px以下、出力は各辺8192px以下かつ33,554,432画素以下です。出力の各辺は入力の4倍までです。`tile` は32〜512の8の倍数（既定192）、`overlap` は0以上タイル未満（既定8）で、合計4096タイルまでです。指定が上限を超えると登録前に停止します。原寸の転送上限を超えた場合はIAの保存先から取得してください。
+
 ## 履歴から修正を続ける
 
-「さっきの絵」の対象が分からないときは、`ia_get_history` で同じ会話の完了済みGPT Image静止画を検索します。既定は新しい順に5件で、`limit` は1〜20件です。モック、失敗、待機中、キャンセル、GIF、ローカル生成を除きます。候補が複数あるときは画像を見比べて選択します。
+「さっきの絵」の対象が分からないときは、`ia_get_history` で同じ会話のGPT Image完成画像とSwinIRの拡大結果を検索します。既定は新しい順に5件で、`limit` は1〜20件です。候補が複数あるときは画像を見比べて選択します。拡大結果は `operation: "upscale"` で、`target_id` が拡大元の画像IDです。拡大元も履歴にあれば親をたどれます。拡大には生成プロンプトがないため、元の指示文は親ジョブから確認します。
 
 | 探したい内容 | 指定方法 |
 | --- | --- |
@@ -87,7 +100,7 @@ MCPは [ChatGPTの匿名会話ID](https://developers.openai.com/plugins/referenc
 
 生成・編集・再生成が完了したら、Skillは `inspect_image: true` で縮小画像を取得し、依頼箇所と絵全体を確認します。表示だけの依頼は軽量プレビューを使います。追加生成には本人の指示が必要です。「問題があれば再修正」とだけ指定した場合は追加1回までとし、回数が明示された場合はその上限に従います。視覚確認は細部の完全な検出を保証するものではありません。
 
-## 8つのツール
+## 9つのツール
 
 | ツール | 入力と動作 |
 | --- | --- |
@@ -96,9 +109,10 @@ MCPは [ChatGPTの匿名会話ID](https://developers.openai.com/plugins/referenc
 | `ia_generate` | `prompt` が必須。添付の `references`、保存済みの `reference_ids`、各画像の `reference_roles` に対応します。 |
 | `ia_edit` | `prompt` と、元絵の `target` または `target_id` が必須。参照画像や `strokes` による部分編集もできます。 |
 | `ia_regenerate` | `source_job_id` に完了済みジョブを指定。元の入力、マスク、指示文、設定を復元し、明示された項目だけ変更します。実行先は現在の MCP のモードに従います。 |
-| `ia_get_status` | `job_id` で進捗確認。`wait_seconds` を指定すると最大20秒待機します。 |
+| `ia_upscale` | 画像1枚をローカルSwinIRで拡大。倍率または幅と高さを指定します。 |
+| `ia_get_status` | 生成・拡大の `job_id` で進捗確認。`wait_seconds` を指定すると最大20秒待機します。 |
 | `ia_get_result` | `job_id` で画像、送信条件、出力ID、生成時間、取得できた使用量・推定料金を返します。1枚に絞るには `asset_id` を指定します。 |
-| `ia_cancel` | `job_id` で同じ実行モードの待機中ジョブを取り消します。送信後の課金は取り消せません。 |
+| `ia_cancel` | 生成は待機中のみ、拡大は実行中も取消要求が可能です。`can_cancel` を確認してください。送信後の課金は取り消せません。 |
 
 新規生成の既定値は GPT Image 2.6 Sunburst、1920×1088、品質 medium、complexity high、PNG 1枚です。編集は元の寸法を優先します。指定時は幅と高さをセットで渡してください。モデルの制約は IA の capabilities に従います。局所合成の `composite` は元画像と同じ出力寸法が必要です。`strokes` は元画像左上からのピクセル座標で、例は `[{"width":40,"points":[[240,150],[320,170]]}]` です。
 

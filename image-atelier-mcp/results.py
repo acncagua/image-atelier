@@ -74,6 +74,8 @@ async def result(ia, job_id, asset_id=None, original=False, *, web=False, inspec
     data = summary(job)
     p = job["params"]
     data["settings"] = {k: p[k] for k in REPLAY_KEYS if k in p and k not in ("strokes", "change", "keep")}
+    if p["provider"] == "swinir":
+        data["settings"].update({k: job["upscale"][k] for k in ("factor", "fit", "tile", "overlap")})
     data["settings"]["stroke_count"] = len(p.get("strokes", []))
     if job["status"] not in ("completed", "local_error") or not data["outputs"]:
         return reply(data)

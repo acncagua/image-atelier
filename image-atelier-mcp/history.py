@@ -46,6 +46,8 @@ def normalized(text):
 
 def eligible(job):
     params = job["params"]
+    if params["provider"] == "swinir":
+        return job["status"] in ("completed", "local_error") and bool(job["outputs"])
     return (job["status"] == "completed" and job.get("outputs")
             and params["provider"] == "openai" and params.get("format", "png") in ("png", "jpeg", "webp")
             and params.get("model", "").startswith("gpt-image-"))
@@ -77,10 +79,12 @@ class History:
             return "unverified"
         return "same_chat" if self.chat == link["chat"] else "other_chat"
 
-    def reserve(self, job_id, source_id, previous):
+    def reserve(self, job_id, source_id, previous, *, kind=None):
         # 送信前に予約する。応答が失われても再送時に他の会話へ付け替えない。
         # IAに実在する完了ジョブしか検索対象にしないので、登録失敗分は表示されない。
         entry = {"chat": self.chat, "source_job_id": source_id}
+        if kind:
+            entry["kind"] = kind
         if previous:
             saved = self.link(job_id)
             if not saved or saved == entry:
@@ -109,8 +113,14 @@ class History:
         if not ids or not self.directory.is_dir():
             return
         for job in await ia.api("jobs"):
-            if any(item["id"] in ids for item in job.get("outputs", [])):
+            found = ids.intersection(item["id"] for item in job.get("outputs", []))
+            if found:
                 self.check_source(job["id"])
+                ids.difference_update(found)
+        if ids:
+            for job in await ia.api("upscale/jobs", allow_missing=True) or ():
+                if job.get("output") and job["output"]["id"] in ids:
+                    self.check_source(job["id"])
 
     async def records(self, ia, scope):
         # IA全件の応答には画像編集の筆跡も含まれる。通常はこの会話のジョブだけを個別に取得する。
@@ -125,7 +135,7 @@ class History:
                 jobs = sorted((j for j in jobs if j and eligible(j)), key=lambda j: j["created"], reverse=True)
                 return {j["id"]: describe(j, "same_chat", own[j["id"]].get("source_job_id")) for j in jobs}
         records = {}
-        for job in await ia.api("jobs"):
+        for job in await ia.history_jobs():
             if not eligible(job):
                 continue
             if scope == "chat" and job["id"] not in own:
@@ -193,6 +203,7 @@ class History:
 
 def describe(job, relation, source):
     params = job["params"]
+    prompt = params.get("prompt", "")
     outputs = summary(job)["outputs"]
     preferred = [o["id"] for o in outputs if o["kind"] == "composite"] or [o["id"] for o in outputs]
     return {
@@ -200,8 +211,9 @@ def describe(job, relation, source):
         "operation": "regenerate" if source else params["mode"],
         "model": params["model"], "quality": params.get("quality"),
         "target_id": params.get("target"), "outputs": outputs, "display_ids": preferred,
-        "prompt_excerpt": " ".join(params["prompt"].split())[:120],
-        "child_count": 0, "_source": source, "_prompt": params["prompt"],
+        "prompt_excerpt": " ".join(prompt.split())[:120],
+        **({"upscale": job["upscale"]} if "upscale" in job else {}),
+        "child_count": 0, "_source": source, "_prompt": prompt,
     }
 
 

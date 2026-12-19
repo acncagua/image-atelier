@@ -15,6 +15,7 @@ DEFAULTS = {
     "quality": "medium", "n": 1, "format": "png",
 }
 PENDING = {"queued", "sending"}
+UPSCALE_ACTIVE = {"queued", "loading", "upscaling", "adjusting", "saving", "cancel_requested"}
 REPLAY_KEYS = (
     *OPTIONS, "mode", "prompt", "change", "keep", "target", "refs", "strokes",
     "composite", "feather", "reference_sheets", "send_generation_refs",
@@ -25,6 +26,33 @@ class AtelierError(Exception):
     """呼び出し元に表示できるエラー。"""
 
 
+def upscale_job(raw):
+    """IAの専用GPUキューを通常の結果取得・履歴で扱える形に揃える。"""
+    params = raw["params"]
+    if params.get("kind") != "upscale":
+        raise AtelierError("GPU診断はアップスケールの対象外です。")
+    options = params["options"]
+    status = raw["status"]
+    output = raw.get("output")
+    if status == "export_failed":
+        status = "local_error"
+    message = raw["message"]
+    # 子プロセスが返す例外にはローカルのパスが含まれる場合がある。
+    if status == "failed":
+        message = "拡大に失敗しました。IAのアップスケール履歴で詳細を確認してください。"
+    return {
+        "id": raw["id"], "created": raw["created"], "status": status, "message": message,
+        "elapsed": raw.get("elapsed"), "estimate": 0,
+        "params": {"provider": "swinir", "mode": "upscale", "model": "SwinIR",
+                   "format": "png", "target": params["source_id"],
+                   "width": options["width"], "height": options["height"]},
+        "outputs": [output] if output and status in ("completed", "local_error") else [],
+        "upscale": {k: options[k] for k in ("mode", "factor", "width", "height", "fit", "tile", "overlap")},
+        "progress": {"done": raw.get("done", 0), "total": raw.get("total", options["tiles"])},
+        "worker_error": bool(raw.get("manager_error")),
+    }
+
+
 def summary(job):
     result = {
         "job_id": job["id"], "status": job["status"], "provider": job["params"]["provider"],
@@ -33,6 +61,13 @@ def summary(job):
         "can_cancel": job["status"] == "queued",
         "outputs": [{k: item[k] for k in ("id", "kind", "width", "height")} for item in job["outputs"]],
     }
+    if job["params"]["provider"] == "swinir":
+        result.update(operation="upscale", source_id=job["params"]["target"], upscale=job["upscale"],
+                      progress=job["progress"], can_cancel=job["status"] in UPSCALE_ACTIVE - {"cancel_requested"})
+        if job["status"] in UPSCALE_ACTIVE:
+            result["worker"] = "error" if job["worker_error"] else "running"
+            if job["worker_error"]:
+                result["message"] = "IAのGPUワーカーが停止しています。保存先とIAの状態を確認してください。"
     if job.get("error_type"):
         result["error_type"] = job["error_type"]
     if job.get("http_error"):
@@ -151,23 +186,45 @@ class Atelier:
             "ready": health["state"] == "running" and (self.provider == "mock" or live_ready),
         }
 
-    async def job(self, job_id, *, missing_ok=False):
-        job = await self.api(f"jobs/{job_id}", allow_missing=missing_ok)
+    async def history_jobs(self):
+        jobs = await self.api("jobs")
+        local = await self.api("upscale/jobs", allow_missing=True)
+        jobs.extend(upscale_job(j) for j in local or () if j["params"].get("kind") == "upscale")
+        return sorted(jobs, key=lambda job: job["created"], reverse=True)
+
+    async def generation_job(self, job_id):
+        job = await self.api(f"jobs/{job_id}", allow_missing=True)
         if job is not None:
             p = job["params"]
             if p["provider"] not in ("mock", "openai") or p["format"] not in ("png", "webp", "jpeg"):
-                raise AtelierError("対象はIAのGPT Image静止画ジョブまたはモックです。")
+                raise AtelierError("対象はIAのGPT Image静止画、SwinIR拡大画像またはモックです。")
         return job
+
+    async def job(self, job_id, *, missing_ok=False):
+        # 原寸の分割取得では同じIDを繰り返し照会するため、登録済みの拡大は直接GPUキューを読む。
+        local = self.history and self.history.link(job_id).get("kind") == "upscale"
+        if not local:
+            job = await self.generation_job(job_id)
+            if job is not None:
+                return job
+        raw = await self.api(f"upscale/jobs/{job_id}", allow_missing=True)
+        if raw is not None:
+            return upscale_job(raw)
+        if missing_ok:
+            return None
+        raise AtelierError("ジョブが見つかりません。")
 
     async def status(self, job_id, wait_seconds=0):
         loop = asyncio.get_running_loop()
         deadline = loop.time() + wait_seconds
         job = await self.job(job_id)
-        while job["status"] in PENDING and loop.time() < deadline:
+        local = job["params"]["provider"] == "swinir"
+        active = UPSCALE_ACTIVE if local else PENDING
+        while job["status"] in active and not job.get("worker_error") and loop.time() < deadline:
             await asyncio.sleep(min(1, max(0, deadline - loop.time())))
             job = await self.job(job_id)
         result = summary(job)
-        if job["status"] in PENDING:
+        if not local and job["status"] in PENDING:
             health = await self.api("worker/health")
             result["worker"] = health["state"]
             if health["state"] != "running":
@@ -178,6 +235,14 @@ class Atelier:
         if self.history:
             self.history.check_source(job_id)
         job = await self.job(job_id)
+        if job["params"]["provider"] == "swinir":
+            if job["status"] in ("cancelled", "cancel_requested"):
+                return summary(job)
+            if job["status"] not in UPSCALE_ACTIVE:
+                raise AtelierError("このアップスケールは終了しています。")
+            boot = await self.api("bootstrap")
+            raw = await self.api(f"upscale/jobs/{job_id}/cancel", body={}, token=boot["token"])
+            return summary(upscale_job(raw))
         if job["params"]["provider"] != self.provider:
             raise AtelierError("実行モードが異なるジョブは取り消せません。")
         if job["status"] == "cancelled":
@@ -191,7 +256,10 @@ class Atelier:
         # 署名付きURLは保存しない。同じ添付の再送にはIA登録済みの画像IDを利用する。
         name = "chat-" + hashlib.sha256(file["file_id"].encode()).hexdigest()
         if previous:
-            for item in previous["params"]["input_snapshots"]:
+            params = previous["params"]
+            snapshots = ([await self.api(f"assets/{params['target']}")] if params["provider"] == "swinir"
+                         else params["input_snapshots"])
+            for item in snapshots:
                 if item["name"] == name:
                     return item["id"]
             raise AtelierError("同じrequest_idで異なる添付画像は登録できません。")
@@ -228,7 +296,7 @@ class Atelier:
             raise AtelierError("IA側でAPIキーの設定と実API送信の有効化が必要です。")
         request_id = args.get("request_id") or uuid.uuid4().hex
         job_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"image-atelier-mcp:{request_id}"))
-        previous = await self.job(job_id, missing_ok=True)
+        previous = await self.generation_job(job_id)
         if self.history and not args.get("allow_other_chat"):
             if tool == "ia_regenerate":
                 self.history.check_source(args["source_job_id"])
@@ -236,6 +304,8 @@ class Atelier:
                 await self.history.check_images(self, args)
         if tool == "ia_regenerate":
             source = await self.job(args["source_job_id"])
+            if source["params"]["provider"] == "swinir":
+                raise AtelierError("拡大結果は再生成できません。拡大元から ia_upscale を使ってください。")
             if source["status"] != "completed":
                 raise AtelierError("完了したジョブを再生成元に指定してください。")
             p = {k: source["params"][k] for k in REPLAY_KEYS if k in source["params"]}

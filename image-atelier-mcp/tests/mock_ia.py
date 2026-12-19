@@ -49,7 +49,13 @@ if fake_api:
 with socket.socket() as listener:
     listener.bind(("127.0.0.1", 0))
     port = listener.getsockname()[1]
-    app = ia_server.create_app(folder, mock_gate=None if fake_api else threading.Event(), port=port)
+    runner = Path(__file__).resolve().parents[2] / "image-atelier/tests/fake_upscale_runner.py"
+    app = ia_server.create_app(folder, mock_gate=None if fake_api else threading.Event(), port=port,
+                               gpu_runner=runner if "--real-swinir" not in sys.argv else None)
+    if "--real-swinir" not in sys.argv:
+        model = folder / "mock-swinir.pth"
+        model.write_text("normal", encoding="utf-8")
+        app.state.gpu.configure({"python": sys.executable, "model": str(model)})
     app.state.store.set_settings({"output": str(folder / "exports"), "live": fake_api})
     config = uvicorn.Config(app, log_level="warning", access_log=False)
     server = uvicorn.Server(config)
