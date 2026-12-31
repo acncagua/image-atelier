@@ -8,6 +8,7 @@ import VramControls from './VramControls';
 import StrataSettings from './StrataSettings';
 import {localModels,localSpec,isLocalModel,supportsReferences,localDefaults,selectLocalModel,selectMode,localOutputSize} from './localModels';
 import {followedResult,nextResultEdit} from './jobResult';
+import {createJobPoller} from './jobPolling';
 import {promptInputKey} from './promptRevision';
 import {QWEN_MODEL,qwenDefaults,qwenProblem,referenceLimit} from './qwenOptions';
 import ImageViewer from './ImageViewer';
@@ -46,7 +47,6 @@ function App(){
  const [peResultId,setPEResultId]=useState(null);
  const [usage,setUsage]=useState(null),[usageError,setUsageError]=useState(''),[retrySource,setRetrySource]=useState(null);
  const refreshUsage=()=>api('usage-summary').then(value=>{setUsage(value);setUsageError('');}).catch(()=>setUsageError('料金集計を取得できません。'));
- useEffect(()=>{refreshUsage();const timer=setInterval(refreshUsage,2000);return()=>clearInterval(timer);},[]);
  const [instructionEditors,setInstructionEditors]=useState(()=>({change:parseInstructions('change',defaults.change),keep:parseInstructions('keep',defaults.keep)}));
  const [promptModes,setPromptModes]=useState({});
  function loadParameters(next,saved){const editors={change:restoreInstructions('change',next.change||'',saved?.change),keep:restoreInstructions('keep',next.keep||'',saved?.keep)};const normalized=normalizeImageFormat({...next,change:composeInstructions('change',editors.change),provider:['qwen','comfyui'].includes(next.provider)?'mock':next.provider});setP(normalized);setInstructionEditors(editors);return normalized;}
@@ -60,6 +60,12 @@ function App(){
  const latestSourceKey=useRef(sourceKey);latestSourceKey.current=sourceKey;
  const promptCurrent=promptValid&&promptSourceKey===sourceKey;
  const isLocal=isLocalModel(p.model);
+ useEffect(()=>{
+  if(isLocal)return;
+  refreshUsage();
+  const timer=setInterval(refreshUsage,60000);
+  return()=>clearInterval(timer);
+ },[isLocal,jobs]);
  const resultJob=useMemo(()=>result?jobs.find(job=>job.outputs?.some(output=>output.id===result.id)):null,[jobs,result]);
  const resultSeed=resultJob?.qwen_seed_used;
  const canUseResultSeed=Number.isInteger(resultSeed)&&resultSeed>=0&&resultSeed<=4294967295;
@@ -84,7 +90,9 @@ function App(){
  const gpuBusy=!!vram?.gpu_jobs_busy||jobs.some(j=>['qwen','comfyui'].includes(j.params.provider)&&['queued','sending'].includes(j.status))||gpuJobs.some(j=>['queued','loading','upscaling','adjusting','saving','cancel_requested'].includes(j.status));
  useEffect(()=>{if(!boot||!(isLocal||settingsOpen||vram?.managed))return;let alive=true;const refresh=()=>api('vram/status').then(s=>{if(alive)setVram(s);}).catch(()=>{});refresh();const timer=setInterval(refresh,2500);return()=>{alive=false;clearInterval(timer);};},[!!boot,isLocal,settingsOpen,!!vram?.managed]);
 
- const refresh=async()=>{const [j,l]=await Promise.all([api('jobs'),api('local-edits')]);setJobs(j);setLocalEdits(l);};
+ const [pollJobs]=useState(()=>createJobPoller(api,setJobs));
+ const [pollFailed,setPollFailed]=useState(false);
+ const refresh=()=>Promise.all([pollJobs(null,true),api('local-edits').then(setLocalEdits)]);
  const snapshot=useMemo(()=>({instructionOrderVersion:1,qwenPromptVersion:2,qwenKeep,peResultId,peApplied,retrySource,instructionEditors,promptModes,upscaleSource,upscaleOptions,p,targetId:target?.id||null,refs,resultId:result?.id||null,prompt,promptValid,promptSourceKey,promptArchive,strokes,redo,zoom,pan,brush,tool,lockRatio,tracked,follow}),[qwenKeep,peResultId,peApplied,retrySource,instructionEditors,promptModes,upscaleSource,upscaleOptions,p,target,refs,result,prompt,promptValid,promptSourceKey,promptArchive,strokes,redo,zoom,pan,brush,tool,lockRatio,tracked,follow]);
  async function restoreDraft(saved,warnings=[]){
   if(!saved||typeof saved!=='object'){setMessage('下書きの形式を確認できません。原データを保護しました。');return;}
@@ -112,11 +120,20 @@ function App(){
  }
  const draft=useDraft(snapshot,restoreDraft);
  useEffect(()=>{if(!boot||!draft.ready)return;sessionRequests.current=sessionRequests.current.catch(()=>{}).then(()=>api('comfy/session',{selected:isLocal&&p.mode!=='upscale',keep:qwenKeep})).catch(e=>setMessage(e.message));},[!!boot,draft.ready,isLocal,p.mode,qwenKeep]);
- useEffect(()=>{Promise.all([bootstrap(),api('jobs'),api('presets'),api('local-edits')]).then(([b,j,pr,l])=>{setBoot(b);setSettings(b.settings);setJobs(j);setPresets(pr);setLocalEdits(l);}).catch(e=>setMessage(e.message));let mounted=true;const timer=setInterval(()=>{
+ useEffect(()=>{Promise.all([bootstrap(),api('presets'),api('local-edits')]).then(([b,pr,l])=>{setBoot(b);setSettings(b.settings);setPresets(pr);setLocalEdits(l);}).catch(e=>setMessage(e.message));let mounted=true;const timer=setInterval(()=>{
   api('upscale/jobs').then(j=>{if(mounted)setGpuJobs(j);}).catch(()=>{});
   api('worker/health').then(h=>{if(mounted)setHealth(h);}).catch(()=>{if(mounted)setHealth({state:'unavailable',message:'サーバーの状態を確認できません。'});});
-  api('jobs').then(j=>{if(mounted)setJobs(j);}).catch(()=>{if(mounted)setMessage('ジョブの状態を確認できません。自動で新しい登録はしません。');});
  },1500);return()=>{mounted=false;clearInterval(timer);};},[]);
+ const followedJobId=pending?.state==='unconfirmed'?pending.payload.id:tracked.includes(follow)?follow:null;
+ useEffect(()=>{
+  let active=true;
+  const check=()=>pollJobs(followedJobId).then(reads=>{
+   if(active&&reads.length)setPollFailed(false);
+  }).catch(()=>{if(active)setPollFailed(true);});
+  check();
+  const timer=setInterval(check,1500);
+  return()=>{active=false;clearInterval(timer);};
+ },[pollJobs,followedJobId]);
  useEffect(()=>{if(!draft.id)return;let alive=true;const manager=new Registration(draft.id,api);registration.current=manager;
   readRecord('registrations',draft.id).then(record=>{if(!alive)return;manager.record=record||null;setPending(record||null);if(record?.jobId)setTracked(ids=>[...new Set([...ids,record.jobId])]);const legacy=sessionStorage.getItem('pending-job');if(legacy){api('jobs/'+legacy).then(job=>{setTracked(ids=>[...new Set([...ids,job.id])]);sessionStorage.removeItem('pending-job');setMessage('旧版の未確認ジョブを照会しました。自動再送はしていません。');}).catch(()=>setMessage('旧版の登録状況を確認できません。ID '+legacy+' を保持しています。新規登録は別操作です。'));}setRegistrationReady(true);}).catch(e=>setMessage(e.message));
   return()=>{alive=false;};
@@ -125,13 +142,13 @@ function App(){
  useEffect(()=>{
   if(!registrationReady||pending?.state!=='unconfirmed'||!registeredPendingJob)return;
   let alive=true;const manager=registration.current;
-  manager.confirmExisting(registeredPendingJob).then(job=>{if(alive&&job){setPending(manager.record);setTracked(ids=>[...new Set([...ids,job.id])]);setFollow(job.id);}}).catch(e=>{if(alive)setMessage(e.message);});
+  manager.confirmExisting(registeredPendingJob).then(job=>{if(alive&&job){setPending(manager.record);setTracked(ids=>[...new Set([...ids,job.id])]);setFollow(job.id);setPromptOpen(false);setMessage('同じIDのジョブを確認しました。生成は再送していません。');}}).catch(e=>{if(alive)setMessage(e.message);});
   return()=>{alive=false;};
  },[registrationReady,pending?.state,registeredPendingJob?.id,draft.id]);
  useEffect(()=>{if(draft.ready&&promptSourceKey!==sourceKey){setPEApplied(null);setPEResultId(null);}},[sourceKey,promptSourceKey,draft.ready]);
  useEffect(()=>{if(!follow)return;const job=[...jobs,...gpuJobs].find(j=>j.id===follow);const next=followedResult(job);if(next.image)setResult(next.image);if(next.done)setFollow(current=>current===follow?null:current);},[jobs,gpuJobs,follow]);
- async function acknowledge(job){if(!job)return;setRetrySource(null);setTracked(ids=>[...new Set([...ids,job.id])]);setFollow(job.id);setPending(registration.current.record);setPromptOpen(false);setMessage('ジョブを受け付けました。別の実行は新しいIDで登録できます。');await refresh();}
- async function reconcile(){await act(async()=>{setBusy(true);try{await bootstrap();const job=await registration.current.reconcile();if(job)await acknowledge(job);else if(registration.current.record?.state==='not_found')setMessage('サーバーに未登録であることを確認し、生成ボタンを解除しました。元の送信条件は保管済みです。再送・再生成はしていません。');}finally{setPending(registration.current.record);setBusy(false);}});}
+ function acknowledge(job){if(!job)return;setRetrySource(null);setTracked(ids=>[...new Set([...ids,job.id])]);setFollow(job.id);setPending(registration.current.record);setPromptOpen(false);setMessage('ジョブを受け付けました。別の実行は新しいIDで登録できます。');}
+ async function reconcile(){await act(async()=>{setBusy(true);try{await bootstrap();const job=await registration.current.reconcile();if(job)acknowledge(job);else if(registration.current.record?.state==='not_found')setMessage('サーバーに未登録であることを確認し、生成ボタンを解除しました。元の送信条件は保管済みです。再送・再生成はしていません。');}finally{setPending(registration.current.record);setBusy(false);}});}
  async function loadSavedDraft(record){await act(async()=>{await draft.flush();const id=crypto.randomUUID();const payload=record.payload?.payload||record.payload;await writeRecord('drafts',{...record,payload,id,revision:1,updated:Date.now()});sessionStorage.setItem('atelier-draft-id',id);window.location.reload();});}
  async function adjustAsset(asset,input,options={width:p.width,height:p.height,method:adjust}){await act(async()=>{
   if(input&&strokes.length&&!window.confirm('寸法変更に伴い現在のマスクを消去します。変更前の画像・マスク・指示は下書きの履歴へ保持します。続けますか？'))return;
@@ -179,7 +196,7 @@ function App(){
   if(!promptCurrent){await preview();return;}
   if(!isLocal&&p.provider==='openai'&&retrySource&&!window.confirm('結果不明の履歴から新しいジョブを実行します。前回分と今回分の両方が課金される可能性があります。実行しますか？'))return;
   gate.current=true;setBusy(true);
-  try{await draft.flush();await acknowledge(await registration.current.begin({...params(),prompt}));}
+  try{await draft.flush();acknowledge(await registration.current.begin({...params(),prompt}));}
   catch(error){setMessage(error.message+(['unconfirmed','unsaved'].includes(registration.current?.record?.state)?' / 登録状況を確認してください。':''));}
   finally{setPending(registration.current?.record);gate.current=false;setBusy(false);}
  }
@@ -198,6 +215,7 @@ function App(){
  if(!boot||!draft.ready)return <main className="loading">{!draft.ready?draft.status:(message||'Image Atelier を起動しています…')}<p>{health?.message}</p><button onClick={()=>window.location.reload()}>{!draft.ready?'下書き復元を再試行':'再読み込み'}</button></main>;
  return <><header><h1>Image Atelier</h1><div><span className="connection">{p.mode==='upscale'?'ローカルGPU':isLocal?p.model+' ローカルGPU':p.provider==='mock'?'モック接続':boot.key_set?'APIキー設定済み・アクセス未検証':'APIキー未設定'}</span><button disabled={recovering} onClick={recoverJobs}>{recovering?'中断ジョブを照合中…':'中断ジョブを照合・残処理を取消'}</button><button onClick={()=>act(async()=>{const r=await api('output-folder/open',{mode:p.mode});setMessage('画像フォルダーを開きました: '+r.path);})}>画像フォルダーを開く</button><button onClick={()=>setSettingsOpen(!settingsOpen)}>設定</button></div></header>
  {message?<div className="notice" role="status">{message}<button onClick={()=>setMessage('')}>閉じる</button></div>:null}
+ {pollFailed?<div className="notice" role="status">ジョブの状態を再確認中です。生成の再送はしません。</div>:null}
  <div className="workspace-status">{boot.test_mode?<><button onClick={()=>act(()=>api('__test/mock-gate',{open:true}))}>テスト:処理を進める</button><button onClick={()=>act(()=>api('__test/mock-gate',{open:false}))}>テスト:処理を止める</button></>:null}<span>下書き: {draft.status} · {draft.id?.slice(0,8)}</span>{draft.notice?<span>{draft.notice}</span>:null}<button onClick={()=>act(()=>draft.flush())}>下書きを保存</button><details><summary>他の下書き・調整前の状態</summary><button onClick={()=>act(async()=>setDraftOptions([...(await listRecords()),...(await listRecords('archives'))]))}>一覧を表示</button>{draftOptions.map(d=><button key={d.id} onClick={()=>loadSavedDraft(d)}>{d.label||'下書き'} · {new Date(d.updated).toLocaleString('ja-JP')} · {d.id.slice(0,6)}</button>)}</details><span>ワーカー: {({running:'稼働中',fault:'障害で一時停止',stopped:'停止中',unavailable:'確認不能'})[health?.state]||'確認中'} {health?.current_job?'実行中 '+health.current_job.slice(0,8):''}</span>{health?.state==='fault'?<><span>{health.message}</span><button onClick={()=>act(async()=>setHealth(await api('worker/resume',{})))}>ワーカーを再開（API再送なし）</button></>:null}</div>
  {['unconfirmed','unsaved'].includes(pending?.state)?<div className="notice"><span>{pending.state==='unsaved'?'保存失敗・未送信の登録':'送信結果が未確認の登録'}: {pending.payload.id}。送信時の入力を固定して保持しています。</span><button disabled={busy} onClick={reconcile}>登録状況を確認（再送なし）</button></div>:null}
  <div className="app-layout prompt-workspace"><aside>

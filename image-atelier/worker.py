@@ -81,7 +81,7 @@ class Worker:
     def tick(self):
         if self.state=='fault' or self.stop.is_set():return
         try:
-            queued=[j for j in self.store.jobs() if j['status']=='queued']
+            queued=self.store.jobs(status='queued')
             if queued:self.run(queued[-1]['id'])
         except Exception as error:self.fault(error)
 

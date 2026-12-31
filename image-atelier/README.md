@@ -1,5 +1,7 @@
 # Image Atelier
 
+> **v0.7.1** ではジョブ履歴の差分を取得します。登録の応答が遅い場合は同じIDで状態を確認し、生成を自動で再送しません。初回起動時は履歴DBに状態検索用のインデックスを追加します。更新前にIAを停止し、データのバックアップを取ってください。
+
 > **v0.7.0** ではGPT Image 2.6とアニメーションGIF、Qwen Image 2.1 Turbo、LoRAに対応しました。プロンプトの入力欄を広げ、画像の貼り付けと生成時のSeedの再利用を追加しました。[ComfyUI準備手順と実機検証](docs/COMFYUI_SETUP.md)も参照してください。以前のDiffusers版は[v0.3.1](https://github.com/acncagua/image-atelier/releases/tag/v0.3.1)に保存しています。
 
 SDXLもComfyUI経由で利用できます。モデル欄の「SDXL（ローカル）」を選び、接続確認後にチェックポイントを保存してください。VAE未指定は内蔵VAEを使います。新規生成のHiresFix、CLIP skip（既定2）、デノイズ強度（既定0.7）、Whole picture／Only maskedに対応しています。ブラッシュアップ・部分修正ではHiresFixは無効です。[設定項目と実機検証](docs/COMFYUI_SETUP.md)を参照してください。

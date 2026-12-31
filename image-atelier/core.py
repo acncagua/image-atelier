@@ -14,6 +14,7 @@ import sqlite3
 import threading
 import time
 import uuid
+from collections import deque
 from pathlib import Path
 from datetime import datetime, timezone
 from PIL import Image, ImageDraw, ImageOps
@@ -134,11 +135,15 @@ class Store:
         self.gpu_execution = threading.RLock()
         self.qwen_session = qwen_session.Session(self)
         self.asset_lock = threading.RLock()
+        # A cursor belongs to this server lifetime. Missed/expired cursors get
+        # a fresh snapshot, including after a restart. No history is discarded.
+        self._job_changes = deque([(uuid.uuid4().hex, None)], maxlen=512)
         self.db = sqlite3.connect(self.path/'history.sqlite3', check_same_thread=False)
         self.db.execute('PRAGMA journal_mode=WAL')
         self.db.executescript('CREATE TABLE IF NOT EXISTS assets (id TEXT PRIMARY KEY, meta TEXT); CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, fingerprint TEXT, body TEXT); CREATE TABLE IF NOT EXISTS settings (id TEXT PRIMARY KEY, body TEXT);')
         self.db.commit()
         migrate(self)
+        self.db.execute("CREATE INDEX IF NOT EXISTS jobs_status ON jobs(json_extract(body,'$.status'))")
         from vram_manager import VRAMManager
         self.vram=VRAMManager(self)
 
@@ -187,6 +192,12 @@ class Store:
 
     def response_file(self, ident):
         safe_id(ident);self.job(ident)
+        return self.stored_response(ident)
+
+    def stored_response(self, ident):
+        # The history endpoints already have the row. Avoid a second database
+        # query and JSON decode for every job in the snapshot.
+        safe_id(ident)
         for prefix in ('response_','http_response_'):
             file=self.path/(prefix+ident+'.json')
             if file.is_file():return file
@@ -230,9 +241,25 @@ class Store:
             raise JobNotFound('ジョブが見つかりません。')
         return json.loads(row[0])
 
-    def jobs(self):
+    def jobs(self, status=None):
         with self.lock:
-            return [json.loads(r[0]) for r in self.db.execute('SELECT body FROM jobs ORDER BY rowid DESC')]
+            if status is None:
+                rows=self.db.execute('SELECT body FROM jobs ORDER BY rowid DESC').fetchall()
+            else:
+                rows=self.db.execute("SELECT body FROM jobs WHERE json_extract(body,'$.status')=? ORDER BY rowid DESC",(status,)).fetchall()
+        return [json.loads(r[0]) for r in rows]
+
+    def job_changes(self, since):
+        with self.lock:
+            cursor=self._job_changes[-1][0]
+            changed={}
+            for token,ident in reversed(self._job_changes):
+                if token==since:
+                    return cursor,False,[self.job(key) for key in changed]
+                changed[ident]=None
+        # Read the cursor BEFORE taking the snapshot. Any concurrent writes
+        # can appear again in the next poll, but can never be skipped.
+        return cursor,True,self.jobs()
 
     def save_job(self, job):
         with self.lock:
@@ -244,6 +271,7 @@ class Store:
                 job['budget_status']='settled_estimate'
             self.db.execute('UPDATE jobs SET body=? WHERE id=?',(json.dumps(job,ensure_ascii=False), job['id']))
             self.db.commit()
+            self._job_changes.append((uuid.uuid4().hex,job['id']))
 
     def update_queued(self,ident,changes):
         """Linearization point shared by cancellation and dispatch admission."""
@@ -355,6 +383,7 @@ class Store:
                     job['prompt_enhancement']={'id':enhancement['id'],'source_prompt':enhancement['params']['prompt'],'result':enhancement['result'],'model':'Qwen-Image-2.1-PE-I2I' if context is not None else 'Qwen-Image-2.1-PE-T2I'}
             self.db.execute('INSERT INTO jobs VALUES (?,?,?)',(job['id'],digest,json.dumps(job,ensure_ascii=False)))
             self.db.commit()
+            self._job_changes.append((uuid.uuid4().hex,job['id']))
             return job
 
     def output_category(self,ident):

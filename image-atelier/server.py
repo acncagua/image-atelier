@@ -339,10 +339,14 @@ def create_app(data_path=None, run_worker=True, mock_gate=None, port=18791, gpu_
         return store.submit(p)
 
     def expose_job(job):
-        return {**{k:v for k,v in job.items() if k!='local_machine'},'recovery':store.response_file(job['id']) is not None or (job['params']['provider']=='qwen' and qwen_backend.available(store,job))}
+        return {**{k:v for k,v in job.items() if k!='local_machine'},'recovery':store.stored_response(job['id']) is not None or (job['params']['provider']=='qwen' and qwen_backend.available(store,job))}
 
     @app.get('/api/jobs')
-    def jobs(): return [expose_job(job) for job in store.jobs()]
+    def jobs(since:str|None=None):
+        # Existing clients (including MCP) expect the unfiltered list.
+        if since is None:return [expose_job(job) for job in store.jobs()]
+        cursor,reset,rows=store.job_changes(since)
+        return {'cursor':cursor,'reset':reset,'jobs':[expose_job(job) for job in rows]}
 
     @app.get('/api/jobs/{ident}')
     def job(ident:str):
