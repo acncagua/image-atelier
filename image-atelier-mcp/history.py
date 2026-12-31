@@ -16,6 +16,7 @@ from mcp import types
 
 from atelier import AtelierError, summary
 from results import make_preview
+from toolspec import QWEN_MODEL
 
 
 def chat_digest(meta):
@@ -46,6 +47,8 @@ def normalized(text):
 
 def eligible(job):
     params = job["params"]
+    if params.get('model')==QWEN_MODEL:
+        return job['status'] in ('completed','local_error') and bool(job.get('outputs'))
     if params["provider"] == "swinir":
         return job["status"] in ("completed", "local_error") and bool(job["outputs"])
     return (job["status"] == "completed" and job.get("outputs")
@@ -79,12 +82,14 @@ class History:
             return "unverified"
         return "same_chat" if self.chat == link["chat"] else "other_chat"
 
-    def reserve(self, job_id, source_id, previous, *, kind=None):
+    def reserve(self, job_id, source_id, previous, *, kind=None, private=False):
         # 送信前に予約する。応答が失われても再送時に他の会話へ付け替えない。
         # IAに実在する完了ジョブしか検索対象にしないので、登録失敗分は表示されない。
         entry = {"chat": self.chat, "source_job_id": source_id}
         if kind:
             entry["kind"] = kind
+        if private:
+            entry["private"] = True
         if previous:
             saved = self.link(job_id)
             if not saved or saved == entry:
@@ -103,31 +108,59 @@ class History:
         raise AtelierError("同じrequest_idが別の会話または異なる再生成元で使われています。登録済みの依頼を確認してください。")
 
     def check_source(self, job_id):
-        if self.relation(self.link(job_id)) in ("other_chat", "unverified"):
+        entry=self.link(job_id)
+        if entry.get('private') and self.relation(entry)!='same_chat':
+            raise AtelierError('この画像は元の会話だけで利用できます。')
+        if self.relation(entry) in ("other_chat", "unverified"):
             raise AtelierError("画像の会話が一致しません。他の会話の画像を使う場合は、ユーザーが指定した画像を確認してください。")
 
-    async def check_images(self, ia, args):
+    async def check_images(self, ia, args, *, strict=False, allow_other=False):
+        from qwen_mcp import check_link
         ids = set(args.get("reference_ids", []))
         if args.get("target_id"):
             ids.add(args["target_id"])
-        if not ids or not self.directory.is_dir():
-            return
+        if not ids:
+            return False
+        private=False
         for job in await ia.api("jobs"):
             found = ids.intersection(item["id"] for item in job.get("outputs", []))
+            if job['params'].get('model')==QWEN_MODEL:
+                if found or ids.intersection(job['params'].get('input_ids',[])):
+                    check_link(ia,job['id'])
+                    private=True
+                ids.difference_update(found)
+                continue
             if found:
-                self.check_source(job["id"])
+                link=self.link(job['id'])
+                if (strict or link.get('private')) and self.relation(link)!='same_chat':
+                    raise AtelierError('同じ会話で取得した画像を指定してください。')
+                private=private or bool(link.get('private'))
+                if not allow_other:
+                    self.check_source(job["id"])
                 ids.difference_update(found)
         if ids:
             for job in await ia.api("upscale/jobs", allow_missing=True) or ():
                 if job.get("output") and job["output"]["id"] in ids:
-                    self.check_source(job["id"])
+                    link=self.link(job['id'])
+                    if (strict or link.get('private')) and self.relation(link)!='same_chat':
+                        raise AtelierError('同じ会話の拡大結果を指定してください。')
+                    private=private or bool(link.get('private'))
+                    if not allow_other:
+                        self.check_source(job["id"])
+                    ids.discard(job["output"]["id"])
+        if strict and ids:
+            raise AtelierError('この会話の出力画像であることを確認できません。')
+        return private
 
     async def records(self, ia, scope):
+        from qwen_mcp import MODES,mode
         # IA全件の応答には画像編集の筆跡も含まれる。通常はこの会話のジョブだけを個別に取得する。
         own = {}
         if scope == "chat":
             for path in self.directory.glob("*.json"):
                 link = self.link(path.stem)
+                if link.get('kind') in MODES and link['kind']!=mode(ia):
+                    continue
                 if self.relation(link) == "same_chat":
                     own[str(uuid.UUID(path.stem))] = link
             if len(own) <= 32:
@@ -141,6 +174,12 @@ class History:
             if scope == "chat" and job["id"] not in own:
                 continue
             link = own[job["id"]] if scope == "chat" else self.link(job["id"])
+            if link.get('private') and self.relation(link)!='same_chat':
+                continue
+            if job['params'].get('model')==QWEN_MODEL:
+                if self.relation(link)!='same_chat' or link.get('kind')!=mode(ia):
+                    continue
+                job=await ia.job(job['id'])
             records[job["id"]] = describe(job, self.relation(link), link.get("source_job_id"))
         return records
 
@@ -210,6 +249,8 @@ def describe(job, relation, source):
         "job_id": job["id"], "created": job["created"], "relation": relation,
         "operation": "regenerate" if source else params["mode"],
         "model": params["model"], "quality": params.get("quality"),
+        "provider":params["provider"],
+        **({"rewrite_status":job.get("rewrite_status")} if params["model"]==QWEN_MODEL else {}),
         "target_id": params.get("target"), "outputs": outputs, "display_ids": preferred,
         "prompt_excerpt": " ".join(prompt.split())[:120],
         **({"upscale": job["upscale"]} if "upscale" in job else {}),

@@ -1,8 +1,8 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "image-atelier-mcp",
-  "version": "0.4.1",
-  "description": "Image Atelier の GPT Image API で会話から画像を生成・編集し、指定した条件で再生成します。",
+  "version": "0.5.0",
+  "description": "Image Atelier でGPT Imageの生成・編集、Qwen-Image-3.5の見積もり・生成・編集・回収、SwinIR拡大、会話ごとの履歴確認を行います。",
   "extensions": {
     "com.openai": {
       "interface": {

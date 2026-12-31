@@ -58,6 +58,8 @@ class Backend(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(folder.cleanup)
         self.folder = Path(folder.name)
         extra = ["--fake-api"] if self.fake_api else []
+        if getattr(self,'fake_qwen',False):
+            extra.append('--fake-qwen')
         ia = subprocess.Popen([IA_PYTHON, "-B", ROOT / "tests/mock_ia.py", folder.name, *extra],
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
@@ -189,12 +191,13 @@ class Bridge(Backend):
 
     async def test_stdio_workflow(self):
         params = StdioServerParameters(command=sys.executable,
-                                      args=["-B", str(ROOT / "ia_mcp.py"), "--ia-port", str(self.port)])
+                                      args=["-B", str(ROOT / "launch_mcp.py"), "--ia-port", str(self.port)])
         async with stdio_client(params) as streams, ClientSession(*streams) as client:
             self.client = client
             await client.initialize()
             listed = (await client.list_tools()).tools
-            self.assertEqual(len(listed), 9)
+            self.assertEqual(len(listed), 10)
+            self.assertIn('ia_recover',{tool.name for tool in listed})
             upscale = next(t for t in listed if t.name == "ia_upscale")
             self.assertEqual(upscale.meta["openai/fileParams"], ["source"])
             self.assertEqual({t.name for t in listed}, set(VALIDATORS))
@@ -370,7 +373,7 @@ class Bridge(Backend):
             async with streamable_http_client(url, http_client=http) as (r, w, _), ClientSession(r, w) as client:
                 self.client = client
                 await client.initialize()
-                self.assertEqual(len((await client.list_tools()).tools), 9)
+                self.assertEqual(len((await client.list_tools()).tools), 10)
                 self.assertTrue((await self.call("ia_get_capabilities"))["ready"])
                 await self.gate(True)
                 job = await self.call("ia_generate", **BASE)
@@ -393,6 +396,8 @@ class InputTests(unittest.TestCase):
             directory = Path(folder)
             with ZipFile(build(output_dir=directory)) as archive:
                 self.assertIn("ia_mcp.py", archive.namelist())
+                self.assertIn("launch_mcp.py", archive.namelist())
+                self.assertIn("qwen_mcp.py", archive.namelist())
                 self.assertIn("upscale.py", archive.namelist())
                 self.assertIn("preview.html", archive.namelist())
             tunnel_id = "tunnel_" + "0" * 32

@@ -15,6 +15,8 @@ from PIL import Image
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "image-atelier"))
 import core
 import server as ia_server
+import local_config
+import qwen_cloud
 from imaging import png
 
 
@@ -41,6 +43,30 @@ def fake_openai_client(**options):
         yield client, {}
 
 folder = Path(sys.argv[1])
+local_config.CONFIG_PATH=folder/'empty-config.json'
+fake_qwen = '--fake-qwen' in sys.argv
+if fake_qwen:
+    keys={}
+    qwen_cloud.credentials.read=keys.get
+    qwen_cloud.credentials.write=keys.__setitem__
+
+    def fake_reply(request):
+        if request.method=='POST':
+            with (folder/'qwen-requests').open('a',encoding='utf-8') as f:
+                f.write('submit\n')
+            return httpx.Response(200,json={'output':{'task_id':'private-task'}})
+        if request.url.host=='dashscope-result-sz.oss-cn-shenzhen.aliyuncs.com':
+            assert 'authorization' not in request.headers
+            return httpx.Response(200,content=png(Image.new('RGB',(512,512),'orange')))
+        return httpx.Response(200,json={
+            'output':{'task_id':'private-task','task_status':'SUCCEEDED','rewrite_status':'fallback','choices':[{'message':{'content':[
+                {'image':'https://dashscope-result-sz.oss-cn-shenzhen.aliyuncs.com/example.png?Signature=private'}]}}]},
+            'usage':{'input_image_count':1,'output_image_count':1,'output_width':512,'output_height':512}})
+
+qwen_cloud.save_config(folder,qwen_cloud.Config(),
+                       qwen_cloud.Profile('modelstudio','ap-northeast-1','global','ws-example','test','windows'),
+                       qwen_cloud.Permissions(fake_qwen,fake_qwen,fake_qwen),
+                       new_key='sk-dummy-mcp-only' if fake_qwen else '')
 fake_api = "--fake-api" in sys.argv
 if fake_api:
     core.openai_client = fake_openai_client
@@ -51,7 +77,10 @@ with socket.socket() as listener:
     port = listener.getsockname()[1]
     runner = Path(__file__).resolve().parents[2] / "image-atelier/tests/fake_upscale_runner.py"
     app = ia_server.create_app(folder, mock_gate=None if fake_api else threading.Event(), port=port,
+                               qwen_mcp_live=fake_qwen,
                                gpu_runner=runner if "--real-swinir" not in sys.argv else None)
+    if fake_qwen:
+        app.state.store.cloud.http.transport=httpx.MockTransport(fake_reply)
     if "--real-swinir" not in sys.argv:
         model = folder / "mock-swinir.pth"
         model.write_text("normal", encoding="utf-8")

@@ -1,6 +1,6 @@
 ---
 name: ia-prompt
-description: Image Atelier（IA）での画像生成、前の絵の修正、修正履歴の追跡、再生成、SwinIRによるアップスケールと完成画像の目視確認に使う。同じチャットの作品を特定し、絵を保った高解像度化と描き直しを区別する。
+description: Image Atelier（IA）でのGPT Image・Qwen-Image-3.5の画像生成、前の絵の修正、修正履歴の追跡、再生成、SwinIRによるアップスケールと完成画像の目視確認に使う。同じチャットの作品を特定し、絵を保った高解像度化と描き直しを区別する。
 ---
 
 # Image Atelier で画像を作る
@@ -46,6 +46,15 @@ IAを指定されたときは `ia_*` ツールを使う。プロンプトの相�
 - 倍率は `factor`（既定2、1超〜4、小数可）。1920×1088の2倍は3840×2176。指定解像度なら倍率を省き `width` と `height` を両方渡す。縦横比が異なる場合は既定の `fit: "pad"` で全体を保ち透明余白を付けることを伝える。中央切り抜きは `crop`、変形は `stretch` を明示されたときだけ使う。倍率と寸法が矛盾するときは確認する。
 - 固有の `request_id` を使い、返された拡大ジョブIDで `ia_get_status(wait_seconds=15)` を確認する。`queued`、`loading`、`upscaling`、`adjusting`、`saving`、`cancel_requested` は処理中。進捗は `progress.done` と `progress.total`。取消依頼時は `can_cancel` を確認して `ia_cancel` を使う。ワーカー停止や失敗、中断、結果不明時は自動再実行しない。`local_error` では取得済みの画像があれば表示し、IAの「保存を再試行」を案内する。
 - 完了後は拡大ジョブの `ia_get_result(job_id, inspect_image=true)` で実寸と画像を確認し、元の構図、輪郭、文字、余白や欠けを見比べる。縮小表示で判別できない細部を断定しない。拡大後の寸法と原寸の保存方法を伝える。
+
+## Qwen-Image-3.5を指定された場合
+
+- `ia_get_capabilities` の `qwen_cloud` を確認する。会話を識別できない、接続先が不明、実行不可の場合はその理由を伝える。ツール定義にQwenのモデルや確認用引数がない場合は接続のツール更新を案内し、GPT Imageに切り替えない。モックはテストとして依頼された場合だけ使用する。
+- `ia_generate` と `ia_edit` で `model: "qwen-image-3.5"` を明示する。Qwenの `ia_regenerate` は同一会話の完了ジョブを指定する。参考画像が渡せない場合は先に本人に確認する。別会話の画像は `scope: "all"` や `allow_other_chat` でも使用しない。
+- 画像1は編集対象、着色ガイドを使うときだけ画像2はガイド、その後に参照資料を置く。合計10枚まで。役割・人物・変更範囲・維持指示を最終指示文に含める。PNG出力は1〜6枚。GPT用の品質とcomplexityは送らない。
+- 継続編集は原則RGB画像1枚、`consistent_edit=true`、`prompt_extend=false`。透過出力 `force_rgba` と併用しない。複数画像の試験や透過入力の背景合成は同意後に選ぶ。ガイドは入力料金が1枚増える。合成用マスクそのものは送らない。
+- 最初の呼び出しは見積もり。接続先と画像順・枚数、補強方式、金額を確認し、承認された条件と照合する。生成の許可がない場合はここで止める。登録時だけ同じ引数に返された `request_id` と `confirmation` を付ける。見積もりやモックを生成完了として報告しない。
+- `ia_get_status` で状況を確認し、`ia_get_result` で完成画像を検品する。取得失敗時は `can_resume`、`can_reprocess` に従って `ia_recover` の `resume` または `reprocess` を使う。再生成で補わない。取消は利用者が指示し `can_cancel=true` の場合のみ行い、状態を再照会する。
 
 ## GPT Imageで生成・編集・再生成する
 

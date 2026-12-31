@@ -8,7 +8,7 @@ import uuid
 
 import httpx
 
-from toolspec import OPTIONS
+from toolspec import OPTIONS, QWEN_FIELDS, QWEN_MODEL
 
 DEFAULTS = {
     "model": "gpt-image-2.6-sunburst", "width": 1920, "height": 1088,
@@ -17,7 +17,7 @@ DEFAULTS = {
 PENDING = {"queued", "sending"}
 UPSCALE_ACTIVE = {"queued", "loading", "upscaling", "adjusting", "saving", "cancel_requested"}
 REPLAY_KEYS = (
-    *OPTIONS, "mode", "prompt", "change", "keep", "target", "refs", "strokes",
+    *OPTIONS, *QWEN_FIELDS, "mode", "prompt", "change", "keep", "target", "refs", "strokes",
     "composite", "feather", "reference_sheets", "send_generation_refs",
 )
 
@@ -61,6 +61,18 @@ def summary(job):
         "can_cancel": job["status"] == "queued",
         "outputs": [{k: item[k] for k in ("id", "kind", "width", "height")} for item in job["outputs"]],
     }
+    if job["params"].get("model")==QWEN_MODEL:
+        result.update(model=QWEN_MODEL,phase=job.get('phase'),remote_state=job.get('remote_state'),
+                      rewrite_status=job.get('rewrite_status'),
+                      acquired=job.get('acquired',0),received_count=job.get('received_count'),
+                      can_cancel=bool(job.get('can_cancel')),can_resume=bool(job.get('can_resume')),
+                      can_reprocess=bool(job.get('recovery')),deadline=job.get('cloud_deadline'),
+                      pending_usd=job.get('unconfirmed'),budget_status=job.get('budget_status'))
+        for item,raw in zip(result['outputs'],job['outputs']):
+            if 'pixels' in raw:
+                item['pixels']=raw['pixels']
+            if 'lineage' in raw:
+                item['lineage']=raw['lineage']
     if job["params"]["provider"] == "swinir":
         result.update(operation="upscale", source_id=job["params"]["target"], upscale=job["upscale"],
                       progress=job["progress"], can_cancel=job["status"] in UPSCALE_ACTIVE - {"cancel_requested"})
@@ -156,11 +168,16 @@ class Atelier:
                     return response.content, total
         raise AtelierError("原寸画像の指定範囲を取得できません。IAの履歴から画像を確認してください。")
 
-    async def api(self, path, *, body=None, token=None, binary=False, allow_missing=False):
+    async def api(self, path, *, body=None, token=None, binary=False, allow_missing=False,bridge=None):
+        if path=='bootstrap' and self.provider=='mock':
+            path='bootstrap?no_credentials=true'
         if body is None:
             response = await self.client.get(path)
         else:
-            response = await self.client.post(path, json=body, headers={"X-Atelier-Token": token})
+            headers={"X-Atelier-Token": token}
+            if bridge:
+                headers["X-Atelier-MCP"]=bridge
+            response = await self.client.post(path, json=body, headers=headers)
         if allow_missing and response.status_code == 404:
             return None
         if not response.is_success:
@@ -172,11 +189,14 @@ class Atelier:
         return response.content if binary else response.json()
 
     async def capabilities(self):
+        import qwen_mcp
         boot = await self.api("bootstrap")
         caps = boot["capabilities"]
         health = await self.api("worker/health")
         live_ready = boot["key_set"] and boot["settings"]["live"] and not boot["test_mode"]
+        qwen,_=await qwen_mcp.discovery(self)
         return {
+            "qwen_cloud":qwen,
             **{key: caps[key] for key in ("dimensions", "formats", "max_images", "max_outputs", "max_file_bytes")},
             "models": {name: {k: spec[k] for k in ("qualities", "complexities") if k in spec}
                        for name, spec in caps["models"].items()},
@@ -193,20 +213,31 @@ class Atelier:
         return sorted(jobs, key=lambda job: job["created"], reverse=True)
 
     async def generation_job(self, job_id):
+        import qwen_mcp
+        if self.history and self.history.link(job_id).get('kind') in qwen_mcp.MODES:
+            return await qwen_mcp.job(self,job_id)
         job = await self.api(f"jobs/{job_id}", allow_missing=True)
         if job is not None:
             p = job["params"]
+            if p.get("model")==QWEN_MODEL:
+                raise AtelierError("このQwenジョブと会話の対応を確認できません。")
             if p["provider"] not in ("mock", "openai") or p["format"] not in ("png", "webp", "jpeg"):
                 raise AtelierError("対象はIAのGPT Image静止画、SwinIR拡大画像またはモックです。")
         return job
 
-    async def job(self, job_id, *, missing_ok=False):
+    async def job(self, job_id, *, missing_ok=False, allow_other=False):
+        if self.history and (not allow_other or self.history.link(job_id).get('private')):
+            self.history.check_source(job_id)
         # 原寸の分割取得では同じIDを繰り返し照会するため、登録済みの拡大は直接GPUキューを読む。
         local = self.history and self.history.link(job_id).get("kind") == "upscale"
         if not local:
             job = await self.generation_job(job_id)
             if job is not None:
                 return job
+            if self.history and self.history.link(job_id).get("kind","").startswith("qwen_"):
+                if missing_ok:
+                    return None
+                raise AtelierError("この会話のQwenジョブが見つかりません。")
         raw = await self.api(f"upscale/jobs/{job_id}", allow_missing=True)
         if raw is not None:
             return upscale_job(raw)
@@ -226,12 +257,21 @@ class Atelier:
         result = summary(job)
         if not local and job["status"] in PENDING:
             health = await self.api("worker/health")
-            result["worker"] = health["state"]
-            if health["state"] != "running":
+            if job["params"]["model"]==QWEN_MODEL:
+                result["worker"]="fault" if health.get("cloud_fault") else "running"
+                if health.get("cloud_fault"):
+                    result["message"]="Qwenワーカーを確認してください。再送は行いません。"
+            elif health["state"] != "running":
+                result["worker"] = health["state"]
                 result["message"] = health["message"]
+            else:
+                result["worker"]="running"
         return result
 
     async def cancel(self, job_id):
+        import qwen_mcp
+        if self.history and self.history.link(job_id).get('kind') in qwen_mcp.MODES:
+            return await qwen_mcp.action(self,job_id,'cancel')
         if self.history:
             self.history.check_source(job_id)
         job = await self.job(job_id)
@@ -252,7 +292,7 @@ class Atelier:
         boot = await self.api("bootstrap")
         return summary(await self.api(f"jobs/{job_id}/cancel", body={}, token=boot["token"]))
 
-    async def upload(self, file, boot, previous):
+    async def upload(self, file, boot, previous, *, cloud=False):
         # 署名付きURLは保存しない。同じ添付の再送にはIA登録済みの画像IDを利用する。
         name = "chat-" + hashlib.sha256(file["file_id"].encode()).hexdigest()
         if previous:
@@ -265,6 +305,8 @@ class Atelier:
             raise AtelierError("同じrequest_idで異なる添付画像は登録できません。")
         raw = await download_file(file, boot["capabilities"]["max_file_bytes"])
         body = {"name": name, "data": base64.b64encode(raw).decode("ascii")}
+        if cloud:
+            body["cloud_input"]=True
         asset = await self.api("assets", body=body, token=boot["token"])
         return asset["id"]
 
@@ -291,19 +333,32 @@ class Atelier:
         p["refs"] = [{"id": ident, "role": role} for ident, role in zip(uploaded + ids, roles, strict=True)]
 
     async def submit(self, tool, args):
+        import qwen_mcp
+        replay = tool=="ia_regenerate" and self.history and self.history.link(args["source_job_id"]).get("kind") in qwen_mcp.MODES
+        if replay and args.get("model",QWEN_MODEL)!=QWEN_MODEL:
+            raise AtelierError("Qwenの再生成先を別サービスに変更できません。")
+        if args.get("model")==QWEN_MODEL or replay:
+            return await qwen_mcp.submit(self,tool,args)
+        if set(args).intersection({*QWEN_FIELDS,'reference_people','confirmation'}):
+            raise AtelierError("Qwen専用の設定にはmodel=qwen-image-3.5を明示してください。")
         boot = await self.api("bootstrap")
         if self.provider == "openai" and (boot["test_mode"] or not boot["key_set"] or not boot["settings"]["live"]):
             raise AtelierError("IA側でAPIキーの設定と実API送信の有効化が必要です。")
         request_id = args.get("request_id") or uuid.uuid4().hex
         job_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"image-atelier-mcp:{request_id}"))
+        if self.history and qwen_mcp.read_preview(self.history,job_id):
+            raise AtelierError('Qwenの見積もりに使用したrequest_idを他のモデルに使用できません。')
         previous = await self.generation_job(job_id)
-        if self.history and not args.get("allow_other_chat"):
+        private=False
+        if self.history:
             if tool == "ia_regenerate":
-                self.history.check_source(args["source_job_id"])
+                private=bool(self.history.link(args["source_job_id"]).get('private'))
+                if not args.get("allow_other_chat"):
+                    self.history.check_source(args["source_job_id"])
             else:
-                await self.history.check_images(self, args)
+                private=await self.history.check_images(self,args,allow_other=args.get("allow_other_chat",False))
         if tool == "ia_regenerate":
-            source = await self.job(args["source_job_id"])
+            source = await self.job(args["source_job_id"],allow_other=args.get("allow_other_chat",False))
             if source["params"]["provider"] == "swinir":
                 raise AtelierError("拡大結果は再生成できません。拡大元から ia_upscale を使ってください。")
             if source["status"] != "completed":
@@ -333,8 +388,8 @@ class Atelier:
             target = await self.api(f"assets/{p['target']}")
             if (p["width"], p["height"]) != (target["width"], target["height"]):
                 raise AtelierError("元画像と同じ寸法で局所合成してください。")
-        if self.history and self.provider == "openai":
-            self.history.reserve(job_id, args.get("source_job_id"), previous)
+        if self.history and (self.provider == "openai" or self.history.chat):
+            self.history.reserve(job_id, args.get("source_job_id"), previous,private=private)
         # IAがジョブIDと入力の一致を原子的に検査する。応答喪失時も自動再送しない。
         try:
             job = await self.api("jobs", body=p, token=boot["token"])

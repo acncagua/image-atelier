@@ -50,7 +50,7 @@ async def source_image(ia, args, boot, previous):
     if "source" in args:
         try:
             async with asyncio.timeout(75):
-                return await ia.upload(args["source"], boot, previous)
+                return await ia.upload(args["source"], boot, previous),False
         except TimeoutError:
             raise AtelierError("添付画像の準備がタイムアウトしました。拡大は未実行です。") from None
     check = ia.history and not args.get("allow_other_chat")
@@ -58,17 +58,19 @@ async def source_image(ia, args, boot, previous):
         job_id = args["source_job_id"]
         if check:
             ia.history.check_source(job_id)
-        source = await ia.job(job_id)
+        source = await ia.job(job_id,allow_other=not check)
         outputs = source["outputs"]
         finished = [o for o in outputs if o["kind"] == "composite"] or outputs
         if source["status"] not in ("completed", "local_error") or not finished:
             raise AtelierError("拡大できる完成画像がありません。")
         if len(finished) != 1:
             raise AtelierError("複数の完成画像があります。拡大する1枚の画像IDを source_id で指定してください。")
-        return finished[0]["id"]
-    if check:
-        await ia.history.check_images(ia, {"target_id": args["source_id"]})
-    return args["source_id"]
+        link=ia.history.link(job_id) if ia.history else {}
+        return finished[0]["id"],bool(link.get('private'))
+    private=False
+    if ia.history:
+        private=await ia.history.check_images(ia, {"target_id": args["source_id"]},allow_other=not check)
+    return args["source_id"],private
 
 
 async def submit(ia, args):
@@ -84,7 +86,7 @@ async def submit(ia, args):
         if not config["ready"]:
             raise AtelierError(config["message"])
     boot = await ia.api("bootstrap")
-    source_id = await source_image(ia, args, boot, previous)
+    source_id,private = await source_image(ia, args, boot, previous)
     meta = await ia.api(f"assets/{source_id}")
     if meta.get("format") == "gif":
         raise AtelierError("拡大する静止画を指定してください。")
@@ -92,7 +94,7 @@ async def submit(ia, args):
     # IA自身で入力上限・出力画素数・タイル数を判定し、無効な依頼の会話リンクを残さない。
     await ia.api("upscale/plan", body=body, token=boot["token"])
     if ia.history:
-        ia.history.reserve(job_id, None, previous, kind="upscale")
+        ia.history.reserve(job_id, None, previous, kind="upscale",private=private)
     try:
         raw = await ia.api("upscale/jobs", body={"id": job_id, "kind": "upscale", **body}, token=boot["token"])
     except (httpx.HTTPError, ValueError):

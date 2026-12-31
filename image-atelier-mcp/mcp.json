@@ -7,7 +7,7 @@
       "args": [
         "run", "--no-project", "--python", "3.12",
         "--with-requirements", "${PLUGIN_ROOT}/requirements.txt",
-        "${PLUGIN_ROOT}/ia_mcp.py", "--live"
+        "${PLUGIN_ROOT}/launch_mcp.py", "--live"
       ],
       "cwd": "${PLUGIN_ROOT}"
     }

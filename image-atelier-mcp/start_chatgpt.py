@@ -84,7 +84,8 @@ async def start(live, reuse_plugin=False):
             )
     async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{IA_PORT}/api/", trust_env=False) as http:
         caps = await Atelier(http, live).capabilities()
-        if not caps["ready"]:
+        qwen=caps.get('qwen_cloud') or {}
+        if not caps["ready"] and not qwen.get('enabled') and not qwen.get('recovery_enabled'):
             raise AtelierError("IAのワーカー状態を確認してください。実行モードではAPI設定と実API送信の有効化も必要です。")
     print("実APIで生成します（有料）。" if live else "モックで起動します。実APIを使うときは --live を指定してください。")
     tunnel_id = personal_id()

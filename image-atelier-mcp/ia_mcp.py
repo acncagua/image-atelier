@@ -56,13 +56,16 @@ async def dispatch(ia, name, args, *, web=False):
         return response
     if name == "ia_cancel":
         return await ia.cancel(**args)
+    if name == "ia_recover":
+        import qwen_mcp
+        return await qwen_mcp.action(ia,**args)
     if name in ("ia_generate", "ia_edit", "ia_regenerate"):
         return await ia.submit(name, args)
     raise AtelierError("未対応のツールです。")
 
 
 def make_server(ia_port, live, *, web=False, history_dir=None):
-    server = Server("image-atelier-mcp", version="0.4.1", instructions=INSTRUCTIONS)
+    server = Server("image-atelier-mcp", version="0.5.0", instructions=INSTRUCTIONS)
     if history_dir is None:
         history_dir = Path(os.environ.get("PLUGIN_DATA") or ROOT) / ".job-links"
     base = f"http://127.0.0.1:{ia_port}/api/"

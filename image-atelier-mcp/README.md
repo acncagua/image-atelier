@@ -1,10 +1,54 @@
 # Image Atelier MCP
 
-ChatGPT で会話した内容をもとに、Windows 上の Image Atelier（IA）から GPT Image API を呼び出します。生成・編集・再生成は IA のジョブとして記録され、既存の保存先、利用額集計、予算設定が適用されます。対象は個人用の静止画ワークフローです。
+ChatGPT で会話した内容をもとに、Windows 上の Image Atelier（IA）から GPT Image API または Qwen-Image-3.5 を呼び出します。生成・編集・再生成は IA のジョブとして記録され、既存の保存先、利用額集計、予算設定が適用されます。対象は個人用の静止画ワークフローです。
+
+v0.5.0では `start-chatgpt.cmd` とローカル用プラグインが `launch_mcp.py` を経由します。MCPサーバーには画像生成用APIキーを渡さず、Web連携に必要な接続情報だけを引き継ぎます。Qwen-Image-3.5は見積もり・生成・編集・履歴・回収に対応します。
+
+<a id="qwen-mcp"></a>
+## Qwen-Image-3.5を使う
+
+[実機評価の記録](../image-atelier/docs/QWEN_IMAGE_3_5_PHASE7.md)の02と08は、隔離したローカルMCP経由です。登録済みのChatGPT接続は使っていません。2026年12月31日確認の東京・Globalの公開単価は入力1枚0.007067米ドル、1K出力0.011307米ドル、2K出力0.022613米ドルです。請求額は発行元の明細で確認します。
+
+画像の生成状態と補強の実行結果は別です。`rewrite_status=fallback` の場合は画像が完成していても、指定した補強方式の成功は未確認です。再生成せずに保存済み結果を確認してください。受付不明は自動再送せず、回収可能なタスクは元の接続条件で24時間以内に `ia_recover` を使います。キーが漏えいした場合は発行元で失効させ、明細を確認してください。MCPに画像生成キーは登録しません。
+
+IA v0.8.0とMCP v0.5.0を同じPC、同じOSユーザー、一時フォルダーを共有できる環境で使用します。[専用設定](../image-atelier/docs/QWEN_IMAGE_3_5_SETUP.md)でWindows資格情報を選び、クラウド通信・有料生成・MCPからの有料生成を許可します。IAを起動してから `start-live.bat` でMCPを起動します。OpenAI側の有料設定は不要です。QwenのAPIキーをMCP、プラグイン、チャットに入力しないでください。
+
+### 見積もりを確認してから登録する
+
+1. `ia_get_capabilities` で `chat_identified` と `qwen_cloud.ready`、`mode`、接続先、画像制限を確認します。トップレベルの `provider` と `ready` は従来のGPT Image側の状態です。会話を識別できないクライアントではQwenを使用できません。
+2. 新規生成と編集では `model` に `qwen-image-3.5` を明示します。初回の応答は `status=preview`、`submitted=false` で、まだ生成ジョブはありません。モックは外部の添付URLを取得しません。文字だけの新規生成から始め、同じ会話の出力IDを編集・資料に使えます。
+3. `quote` の地域・推論範囲・金額、`input_roles` の順序、入力数、出力数、`parameters` の設定を確認します。モックで示す金額は参考額で、実際の課金はありません。プロファイル未設定時は見積額が未確認になります。
+4. 実行が承認された範囲内で、同じツールに同じ引数と、見積もりから返った `request_id` と `confirmation` を渡します。条件を変更する場合は新しい依頼IDで見積もりを取り直します。通信障害時は依頼IDを変更せず、既存ジョブを照会してください。
+5. `ia_get_status` と `ia_get_result` で進捗と完成画像を確認します。生成の受付が不明なら新しい生成要求を送らないでください。
+
+モックの見積もり例です。別の依頼では新しい `request_id` を使用してください。
+
+```json
+{
+  "model": "qwen-image-3.5",
+  "request_id": "sample-qwen-001",
+  "prompt": "A blue balloon above a meadow",
+  "width": 1024,
+  "height": 1024,
+  "n": 1,
+  "prompt_extend": false,
+  "seed": 0
+}
+```
+
+### 編集・再生成・回収
+
+- `ia_edit` の `target_id` に同じ会話の完成画像を1枚指定します。厳密な継続編集は `consistent_edit=true`、補強OFF、RGB基準画像1枚です。透過入力のRGB背景色は本人の確認後に `rgb_background` へ指定します。`force_rgba=true` との併用はできません。
+- 部分修正では `strokes` を指定します。`guide_from_mask=true` はガイドを画像2に加算し、`composite=true` はIA内だけで局所合成します。参照資料は添付、画像IDの順で、その後にテキストを送ります。役割と対象人物は `reference_roles`、`reference_people` で指定し、モデル向けの最終指示文にも反映します。
+- `ia_regenerate` はQwenの完了ジョブから元の条件を復元します。会話・実行モード・接続先と版が変わった場合は停止します。別サービスには自動で切り替えません。元の出力を修正したい場合は `ia_edit` を使います。
+- `ia_recover` の `operation=reprocess` は保存済みデータをローカル再処理します。`operation=resume` は同じタスクの結果照会・取得を再開します。新しい生成は行いません。後者には通信許可と回収可能なタスクが必要です。`ia_cancel` は `can_cancel` を確認して使用してください。
+- `scope=all` と `allow_other_chat=true` でも別会話のQwen画像を閲覧・再利用できません。Qwen由来の拡大・編集結果も元の会話に限定します。従来の独立したGPT Image・SwinIRの明示的な全体検索は維持しています。
+- IAとMCPのローカル連携には、IAの起動中だけ使う照合情報をOSの一時フォルダーに置きます。ブラウザ用の操作トークンだけではMCPの依頼として登録できません。同じOSユーザーのローカル環境と、会話識別情報を渡す接続元を信頼する個人利用向けの構成です。
+- `.job-links/qwen-previews` に見積もりと依頼の照合用データ、画像IDを保存します。APIキー・署名付きURL・プロンプト本文は保存しません。会話との対応を保つため、更新時は `.job-links` を維持してください。
 
 ## v0.4 系の導入
 
-1. [Image Atelier 本体 v0.7.1](https://github.com/acncagua/image-atelier/releases/tag/v0.7.1) とMCPのWindows用ZIPを同じ親フォルダーに展開します。`image-atelier` で本体のセットアップを済ませ、`start.cmd` で起動してください。
+1. [Image Atelier 本体 v0.8.0](https://github.com/acncagua/image-atelier/releases/tag/v0.8.0) とMCPのWindows用ZIPを同じ親フォルダーに展開します。`image-atelier` で本体のセットアップを済ませ、`start.cmd` で起動してください。
 2. Python 3.12 と uv を用意し、`image-atelier-mcp` の `setup.cmd` を実行します。
 3. ChatGPT Webで使う場合は [OpenAI公式のtunnel-client](https://github.com/openai/tunnel-client/releases/latest) を入手し、`bin\tunnel-client.exe` に配置します。[Web版の初回登録手順](#web版の初回登録再構築)に進みます。接続用のIDと認証情報は各自のアカウントで用意します。
 
@@ -12,11 +56,11 @@ ChatGPT で会話した内容をもとに、Windows 上の Image Atelier（IA）
 
 ## 登録後に実APIで使う
 
-1. IAを別途起動し、実API送信を有効にします。
+1. IAを別途起動し、利用するサービスの送信を許可します。
 2. [start-live.bat](start-live.bat) をダブルクリックします。MCPと接続用トンネルが起動します。接続中は端末を開いておきます。終了するときはその端末で Ctrl+C を押します。
 3. ChatGPTの新しい会話で `@Image Atelier` を選びます。接続だけを試す場合は「ia_get_capabilities で provider と ready だけ確認して」と依頼します。`openai` と `true` なら実APIを使う準備ができています。生成・編集・再生成にはAPI料金が発生します。
 
-**Image Atelier** と **Image Atelier Web** は同じ個人用MCPの9ツールを利用します。両方に画像の指示文作成、アップスケール、修正履歴の追跡、生成後の視覚確認を行うSkillを登録しています。
+**Image Atelier** と **Image Atelier Web** は同じ個人用MCPの10ツールを利用します。更新後はChatGPT側でツールを更新し、`ia_recover` と `ia_generate` のQwen用引数を確認してください。両方に画像の指示文作成、アップスケール、修正履歴の追跡、生成後の視覚確認を行うSkillを登録しています。
 
 v0.2.0では、Web版から接続済みアプリを参照します。旧版で作った `dist\image-atelier-mcp-chatgpt.zip` はトンネルIDの移行に使えます。個人用の登録が完了すると、起動時には `personal-tunnel.local.json` に記録されたIDと現在の関連付けを照合します。
 
@@ -98,13 +142,13 @@ v0.4.1のSkillでは、予定した参考画像を1枚でも生成先に渡せ�
 
 修正元は実際の編集対象の画像IDから探します。参考資料は親に含めません。再生成は元ジョブIDを保存し、局所合成では `display_ids` に完成版を優先します。関連付けのない画像を再添付した場合や、元データが残っていない場合は追跡がそこで止まります。
 
-MCPは [ChatGPTの匿名会話ID](https://developers.openai.com/plugins/reference) と、利用できる場合は匿名ユーザーIDをハッシュ化し、ジョブID・再生成元IDとの対応だけを `.job-links` に保存します。設定や画像履歴の本体は引き続きIAが管理します。対応ファイルはGitと配布ZIPに含めません。
+MCPは [ChatGPTの匿名会話ID](https://developers.openai.com/plugins/reference) と、利用できる場合は匿名ユーザーIDをハッシュ化し、ジョブID・再生成元ID・実行種別との対応を `.job-links` に保存します。設定や画像履歴の本体は引き続きIAが管理します。対応ファイルはGitと配布ZIPに含めません。
 
-導入前・IA画面から直接作った作品は `unassigned`（所属不明）です。会話IDが届かない場合は `chat_identified=false` と空の履歴を返します。別の会話と分かっている画像や、所属を照合できない登録済み画像の編集・参照・再生成は通常の呼び出しでは止まります。別の会話の特定画像を使うことを本人が明示した場合だけ `allow_other_chat: true` を指定します。会話区分は作品の取り違えを防ぐための機能で、個人用接続の利用者はID指定で保存画像を取得できます。
+導入前・IA画面から直接作った作品は `unassigned`（所属不明）です。会話IDが届かない場合は `chat_identified=false` と空の履歴を返します。別の会話と分かっている画像や、所属を照合できない登録済み画像の編集・参照・再生成は通常の呼び出しでは止まります。別の会話の特定画像を使うことを本人が明示した場合だけ `allow_other_chat: true` を指定します。この例外は別会話のQwen画像やその派生結果には適用されません。
 
 生成・編集・再生成が完了したら、Skillは `inspect_image: true` で縮小画像を取得し、依頼箇所と絵全体を確認します。表示だけの依頼は軽量プレビューを使います。追加生成には本人の指示が必要です。「問題があれば再修正」とだけ指定した場合は追加1回までとし、回数が明示された場合はその上限に従います。視覚確認は細部の完全な検出を保証するものではありません。
 
-## 9つのツール
+## 10個のツール
 
 | ツール | 入力と動作 |
 | --- | --- |
@@ -112,10 +156,11 @@ MCPは [ChatGPTの匿名会話ID](https://developers.openai.com/plugins/referenc
 | `ia_get_history` | 同じ会話の画像検索、元ジョブの追跡、派生ジョブの取得、サムネイルの確認。 |
 | `ia_generate` | `prompt` が必須。添付の `references`、保存済みの `reference_ids`、各画像の `reference_roles` に対応します。 |
 | `ia_edit` | `prompt` と、元絵の `target` または `target_id` が必須。参照画像や `strokes` による部分編集もできます。 |
-| `ia_regenerate` | `source_job_id` に完了済みジョブを指定。元の入力、マスク、指示文、設定を復元し、明示された項目だけ変更します。実行先は現在の MCP のモードに従います。 |
+| `ia_regenerate` | `source_job_id` に完了済みジョブを指定。元の入力、マスク、指示文、設定を復元し、明示された項目だけ変更します。Qwenでは登録時の実行モードと接続条件を維持します。 |
 | `ia_upscale` | 画像1枚をローカルSwinIRで拡大。倍率または幅と高さを指定します。 |
 | `ia_get_status` | 生成・拡大の `job_id` で進捗確認。`wait_seconds` を指定すると最大20秒待機します。 |
 | `ia_get_result` | `job_id` で画像、送信条件、出力ID、生成時間、取得できた使用量・推定料金を返します。1枚に絞るには `asset_id` を指定します。 |
+| `ia_recover` | Qwenの保存済み画像の再処理または同一タスクの回収を行います。 |
 | `ia_cancel` | 生成は待機中のみ、拡大は実行中も取消要求が可能です。`can_cancel` を確認してください。送信後の課金は取り消せません。 |
 
 新規生成の既定値は GPT Image 2.6 Sunburst、1920×1088、品質 medium、complexity high、PNG 1枚です。編集は元の寸法を優先します。指定時は幅と高さをセットで渡してください。モデルの制約は IA の capabilities に従います。局所合成の `composite` は元画像と同じ出力寸法が必要です。`strokes` は元画像左上からのピクセル座標で、例は `[{"width":40,"points":[[240,150],[320,170]]}]` です。

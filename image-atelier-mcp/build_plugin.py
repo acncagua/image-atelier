@@ -11,7 +11,7 @@ import yaml
 
 ROOT = Path(__file__).resolve().parent
 SKILL = "skills/ia-prompt/SKILL.md"
-LOCAL_FILES = ("ia_mcp.py", "atelier.py", "history.py", "results.py", "toolspec.py", "upscale.py",
+LOCAL_FILES = ("launch_mcp.py", "ia_mcp.py", "atelier.py", "history.py", "results.py", "toolspec.py", "upscale.py","qwen_mcp.py",
                "requirements.txt", "preview.html")
 
 

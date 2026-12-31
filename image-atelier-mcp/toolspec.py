@@ -10,6 +10,8 @@ INSTRUCTIONS = (
     "他の会話やIA全体の最新作に自動で切り替えない。候補が曖昧なら画像を確認してユーザーに選んでもらう。"
     "ia_get_capabilities で設定を確認。会話の確定事項と資料の役割を prompt にまとめ、"
     "新規は ia_generate、元絵の修正は ia_edit、元の条件で再生成は ia_regenerate。"
+    "Qwen-Image-3.5はmodel=qwen-image-3.5を明示し、初回の見積もりで送信先・枚数・金額を確認。"
+    "承認後に同じ条件・request_idとconfirmationを渡す。別会話の利用不可。回収はia_recover、再生成しない。"
     "今の絵を保った拡大・高解像度化には ia_upscale を使う。ローカルSwinIRの準備状態は upscale.ready で確認。"
     "有料の再生成へ自動で切り替えない。"
     "実行ごとに固有の request_id を使い、通信再試行時だけ同じIDを維持する。ia_get_status で完了を確認後、"
@@ -40,15 +42,29 @@ FILE = obj({
     "file_name": {"type": "string"},
 }, ("download_url", "file_id"))
 
+QWEN_MODEL = "qwen-image-3.5"
+QWEN_FIELDS = {
+    "auto_size": {"type":"boolean","description":"出力寸法はモデルに任せ、2Kで見積もる。"},
+    "seed": {"type":["integer","null"],"minimum":0,"maximum":2147483647,"description":"nullでランダム。"},
+    "prompt_extend": {"type":"boolean","description":"プロンプト補強。"},
+    "prompt_extend_mode": {"type":"string","enum":["direct","agent"]},
+    "enable_thinking": {"type":"boolean"},
+    "watermark": {"type":"boolean"},
+    "consistent_edit": {"type":"boolean","description":"元画像を使う継続編集。force_rgbaと排他。"},
+    "force_rgba": {"type":"boolean","description":"透過PNGの強制出力。"},
+    "experimental_multi": {"type":"boolean","description":"複数画像での継続編集を明示的に選ぶ。"},
+    "rgb_background": {"type":"string","pattern":"^#[0-9A-Fa-f]{6}$","description":"同意済みのRGB合成色。"},
+    "guide_from_mask": {"type":"boolean","description":"着色ガイドを画像2として追加。入力1枚分の料金。"},
+}
 OPTIONS = {
-    "model": {"type": "string", "description": "ia_get_capabilities にある GPT Image モデル名。"},
-    "width": integer(16, 3840, "幅。高さと一緒にピクセル単位で指定。"),
-    "height": integer(16, 3840, "高さ。幅と一緒にピクセル単位で指定。"),
+    "model": {"type": "string", "description": "GPT Imageモデル名またはqwen-image-3.5。Qwenの初回は見積もり。"},
+    "width": integer(16, 5792, "幅と高さをセットで指定。制限はモデルごとに確認。"),
+    "height": integer(16, 5792, "高さ。幅とセットで指定。"),
     "quality": {"type": "string", "enum": ["auto", "low", "medium", "high", "xhigh", "max"]},
     "complexity": {"type": "string", "enum": ["low", "medium", "high"],
                    "description": "モデルが対応する場合のみ指定。"},
     "format": {"type": "string", "enum": ["png", "jpeg", "webp"]},
-    "n": integer(1, 4, "生成枚数。既定は1枚。"),
+    "n": integer(1, 6, "生成枚数。Qwenは6枚まで、GPT Imageは4枚まで。"),
 }
 REQUEST = {
     "request_id": {"type": "string", "pattern": "^[a-zA-Z0-9_-]{8,96}$",
@@ -58,6 +74,8 @@ REQUEST = {
     "allow_other_chat": {"type": "boolean",
                          "description": "他のチャットの特定画像を使うようユーザーが明示したときのみtrue。"},
     **OPTIONS,
+    **QWEN_FIELDS,
+    "confirmation": {"type":"string","pattern":"^[a-f0-9]{64}$","description":"Qwen見積もり確認後に同じ条件でのみ指定。"},
 }
 HISTORY = {
     "scope": {"type": "string", "enum": ["chat", "all"], "default": "chat",
@@ -74,10 +92,12 @@ HISTORY = {
     "include_thumbnails": {"type": "boolean", "description": "画像を見分けるため先頭から最大5枚の縮小画像も取得。"},
 }
 INPUTS = {
-    "references": array(FILE, 8, "Chatの添付画像。編集対象を含め最大8枚。"),
-    "reference_ids": array(ID, 8, "IAの画像ID。添付した参照画像の後ろにこの順で追加。"),
-    "reference_roles": array({"type": "string", "enum": ["reference", "face", "body", "style", "outfit"]},
-                             8, "添付→IDの順に参照画像ごとに1つ。省略時はreference。"),
+    "references": array(FILE, 10, "添付画像。元画像・ガイド込みでQwenは10枚、GPT Imageは8枚まで。"),
+    "reference_ids": array(ID, 10, "IAの画像ID。添付した参照画像の後ろにこの順で追加。"),
+    "reference_roles": array({"type": "string", "enum": ["reference", "face", "body", "style", "outfit",
+                             "background","pose","composition","lighting","palette"]},
+                             10, "添付→IDの順に参照画像ごとに1つ。省略時はreference。"),
+    "reference_people": array({"type":"string","maxLength":240},10,"Qwenの参照画像ごとの対象人物。"),
 }
 POINT = {"type": "array", "items": {"type": "number", "minimum": 0, "maximum": 40000000},
          "minItems": 2, "maxItems": 2}
@@ -127,15 +147,15 @@ def tool(name, title, description, schema, *, write=False, files=(), view=False)
 
 
 TOOLS = [
-    tool("ia_get_capabilities", "IAの設定を確認", "GPT Imageの設定、接続状態、ローカルSwinIRの準備状態と寸法制限を取得。",
+    tool("ia_get_capabilities", "IAの設定を確認", "GPT Image・Qwenの設定、接続状態、ローカルSwinIRの準備状態と寸法制限を取得。",
          obj({})),
     tool("ia_get_history", "このチャットの画像履歴を確認",
-         "前回の画像・修正元・別の版を探す。通常は引数なしで同じチャットのGPT Image完成画像と拡大結果を新しい順に取得。"
+         "前回の画像・修正元・別の版を探す。通常は引数なしで同じチャットのGPT Image・Qwen・拡大結果を新しい順に取得。"
          "起点指定で親子関係を追跡。見つからないときは他チャットの画像を推測せず、対象を確認する。",
          obj(HISTORY)),
-    tool("ia_generate", "イラストを生成", "IAで新規生成。参照画像も指定可能。実APIでは課金される。job_idを返す。",
+    tool("ia_generate", "イラストを生成", "IAで新規生成。Qwenは初回に見積もり、確認後にjob_idを返す。実APIでは課金される。",
          obj({**REQUEST, **INPUTS}, ("prompt",)), write=True, files=("references",)),
-    tool("ia_edit", "画像を編集", "IAで元画像を編集。画像1は編集対象、画像2以降は参照資料。実APIでは課金される。",
+    tool("ia_edit", "画像を編集", "画像1は編集対象、ガイド使用時は画像2がガイド、以降は参照資料。Qwenの初回は見積もり。実APIでは課金される。",
          obj({**REQUEST, **INPUTS, **EDIT}, ("prompt",)), write=True, files=("target", "references")),
     tool("ia_regenerate", "条件を復元して再生成",
          "以前の入力・プロンプト・設定を復元し指定項目だけ変更。出力画像の修正にはia_editを使う。実APIでは課金される。",
@@ -153,6 +173,9 @@ TOOLS = [
               "inspect_image": {"type": "boolean", "description": "画像の視覚的な分析を依頼された時だけtrue。表示だけなら省略。"},
               "image_part": integer(0, 127, "原寸表示ボタンの内部取得用。会話から指定しない。")},
              ("job_id",)), view=True),
-    tool("ia_cancel", "ジョブを取り消す", "生成は送信前の待機中のみ。ローカル拡大は実行中も取消要求が可能。can_cancelを参照。",
+    tool("ia_recover", "Qwen結果を回収", "同じ会話のQwenジョブで保存済み画像を再処理、または元のタスクを再照会する。新規生成なし。",
+         obj({"job_id":ID,"operation":{"type":"string","enum":["reprocess","resume"]}},
+             ("job_id","operation")), write=True),
+    tool("ia_cancel", "ジョブを取り消す", "IA待機中、または対応するQwenクラウドの待機中。ローカル拡大は実行中も取消要求が可能。can_cancelを参照。",
          obj({"job_id": ID}, ("job_id",)), write=True),
 ]

@@ -9,9 +9,20 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import personal_tunnel as tunnel
+from launch_mcp import client_env
 
 
 class PersonalTunnelTests(unittest.TestCase):
+    def test_generation_keys_do_not_reach_server_or_tunnel(self):
+        with patch.dict(os.environ, {'IA_QWEN_API_KEY_TEST':'dummy', 'OPENAI_API_KEY':'dummy',
+                                     'CONTROL_PLANE_API_KEY':'test-runtime', 'IA_MCP_TOKEN':'test-token'}):
+            for env in (client_env(True), client_env(False), tunnel.client_environment(*self.args)):
+                self.assertNotIn('IA_QWEN_API_KEY_TEST',env)
+                self.assertNotIn('OPENAI_API_KEY',env)
+            self.assertNotIn('CONTROL_PLANE_API_KEY',client_env(False))
+            self.assertEqual(client_env(True)['IA_MCP_TOKEN'],'test-token')
+            self.assertEqual(os.environ['IA_QWEN_API_KEY_TEST'],'dummy')
+
     def setUp(self):
         folder = self.enterContext(tempfile.TemporaryDirectory())
         self.config = Path(folder) / "test.json"

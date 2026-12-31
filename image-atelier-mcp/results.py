@@ -8,6 +8,7 @@ from PIL import Image
 from mcp import types
 
 from atelier import AtelierError, REPLAY_KEYS, summary
+from toolspec import QWEN_MODEL
 
 # 原寸は明示指定された1枚だけ。プレビューは会話とウィジェットの両方に載るので合計で制限する。
 MAX_ORIGINAL = 5_000_000
@@ -47,10 +48,16 @@ def reply(data, images=(), previews=()):
     )
 
 
+def available(job):
+    return job['status'] in ('completed','local_error') or (
+        job['params'].get('model')==QWEN_MODEL and job.get('remote_state')=='SUCCEEDED'
+        and job['status']=='unknown')
+
+
 async def original_part(ia, job, asset_id, index):
     # 大きなPNGを会話の画像添付に変換させず、表示欄だけで受け取る。
     output = next((item for item in job["outputs"] if item["id"] == asset_id), None)
-    if not output or job["status"] not in ("completed", "local_error"):
+    if not output or not available(job):
         raise AtelierError("取得対象の出力画像がありません。")
     offset = index * PART_BYTES
     if offset >= MAX_CHUNKED_ORIGINAL:
@@ -77,7 +84,7 @@ async def result(ia, job_id, asset_id=None, original=False, *, web=False, inspec
     if p["provider"] == "swinir":
         data["settings"].update({k: job["upscale"][k] for k in ("factor", "fit", "tile", "overlap")})
     data["settings"]["stroke_count"] = len(p.get("strokes", []))
-    if job["status"] not in ("completed", "local_error") or not data["outputs"]:
+    if not available(job) or not data["outputs"]:
         return reply(data)
     selected = [item for item in data["outputs"] if not asset_id or item["id"] == asset_id]
     if not selected:
@@ -85,7 +92,20 @@ async def result(ia, job_id, asset_id=None, original=False, *, web=False, inspec
     if original and not web and len(selected) != 1:
         raise AtelierError("原寸画像を取得するには、出力をasset_idで1枚に絞ってください。")
     # IAは1枚ごとに生出力と合成結果をこの順で記録する。初回は完成版だけを送る。
-    if p.get("composite") and job["status"] == "completed":
+    if p.get("composite") and p.get('model')==QWEN_MODEL:
+        # Match by original output index, even after partial downloads or size mismatch.
+        pairs={}
+        for item in data['outputs']:
+            index=item.get('lineage',{}).get('index')
+            if index is not None:
+                pairs.setdefault(index,{})[item['kind']]=item
+        for pair in pairs.values():
+            if 'raw' in pair and 'composite' in pair:
+                pair['raw']['alternate_id']=pair['composite']['id']
+                pair['composite']['alternate_id']=pair['raw']['id']
+        if not asset_id:
+            selected=[item for item in selected if item['kind']!='raw' or 'alternate_id' not in item]
+    elif p.get("composite") and job["status"] == "completed":
         raw_items = [item for item in data["outputs"] if item["kind"] == "raw"]
         combined = [item for item in data["outputs"] if item["kind"] == "composite"]
         if len(combined) == len(raw_items) == p.get("n", 1):
