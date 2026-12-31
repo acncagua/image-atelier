@@ -1,15 +1,17 @@
 # Image Atelier
 
-Windows向けのローカル画像生成・編集UIです。OpenAI Images API、ComfyUI経由のSDXL・Qwen等の生成・編集、タグ補完、StrataとのVRAM共有、役割付き参照資料、マスクと局所合成、比較、履歴、予算管理に対応します。
+Windows向けのローカル画像生成・編集UIです。OpenAI Images API、Qwen-Image-3.5のクラウドAPI、ComfyUI経由のSDXL・Qwen等の生成・編集、タグ補完、StrataとのVRAM共有、役割付き参照資料、マスクと局所合成、比較、履歴、予算管理に対応します。
 
 ## ダウンロード
 
 | 配布物 | 用途 | 導入手順 |
 | --- | --- | --- |
-| [Image Atelier v0.7.1](https://github.com/acncagua/image-atelier/releases/tag/v0.7.1) | Windowsで画像を生成・編集する本体。ビルド済み画面を同梱 | [IAのREADME](image-atelier/README.md) |
-| [Image Atelier MCP v0.4.1](https://github.com/acncagua/image-atelier/releases/tag/mcp-v0.4.1) | 起動中のIAとChatGPTやローカルMCPクライアントを接続する追加機能 | [MCPのREADME](image-atelier-mcp/README.md) |
+| [Image Atelier v0.8.0](https://github.com/acncagua/image-atelier/releases/tag/v0.8.0) | Windowsで画像を生成・編集する本体。ビルド済み画面を同梱 | [IAのREADME](image-atelier/README.md) |
+| [Image Atelier MCP v0.5.0](https://github.com/acncagua/image-atelier/releases/tag/mcp-v0.5.0) | 起動中のIAとChatGPTやローカルMCPクライアントを接続する追加機能 | [MCPのREADME](image-atelier-mcp/README.md) |
 
 本体だけで画像の生成・編集ができます。MCPも使う場合は両方のWindows用ZIPを同じ場所に展開し、`image-atelier` と `image-atelier-mcp` を並べます。
+
+IA v0.8.0とMCP v0.5.0でQwen-Image-3.5に対応しました。[接続と有料生成の設定](image-atelier/docs/QWEN_IMAGE_3_5_SETUP.md)を済ませると、送信前に画像と料金を確認し、生成・編集・結果回収ができます。
 
 IA v0.7.1ではジョブ履歴の更新を差分取得に変更し、応答が遅いときも同じジョブの状態を確認できるようにしました。MCP v0.4.1のSkillは参考画像を送れない場合に生成前に確認します。
 
