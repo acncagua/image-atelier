@@ -31,8 +31,8 @@ async function request(path, body, signal){
 }
 export async function bootstrap(){const data=await api('bootstrap');token=data.token;return data;}
 export const imageURL=id=>'/api/assets/'+id+'/image';
-export async function upload(file){
+export async function upload(file,cloud=false){
  if(file.size>20000000)throw new Error('画像は20MB以下にしてください。');
  const data=await new Promise((resolve,reject)=>{const reader=new FileReader();reader.onload=()=>resolve(reader.result);reader.onerror=reject;reader.readAsDataURL(file);});
- return api('assets',{name:file.name,data});
+ return api('assets',{name:file.name,data,...(cloud?{cloud_input:true}:{})});
 }

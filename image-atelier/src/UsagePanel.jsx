@@ -3,7 +3,7 @@ import {forecastCost} from './usageData';
 export default function UsagePanel({usage,jobs,p,error}){
  const forecast=forecastCost(jobs,p);
  return <div className="usage-panel">
-  <strong>AtelierのAPI利用額</strong>
+  <strong>OpenAIのAPI利用額</strong>
   {usage?<><div className="usage-totals">{[['day','今日'],['month','今月'],['all','累計']].map(([key,label])=><div key={key}><span>{label}</span><b>${usage.totals[key].estimate.toFixed(4)}</b><small>料金不明 {usage.totals[key].unknown}件 · 処理待ち／中 {usage.totals[key].pending}件</small></div>)}</div>
   <small>使用量から計算した概算です。OpenAIの残高・確定請求額ではありません。登録日基準・日本時間。</small>
   {p.provider==='openai'&&p.mode!=='upscale'?<p>今回の予想（{p.n}枚）：{forecast?`約 $${forecast.amount.toFixed(4)}（同じモード・モデル・品質・寸法の直近${forecast.samples}件から）`:'不明（比較できる履歴なし）'}<small>参照画像や指示文で変わるため、上限保証ではありません。</small></p>:null}

@@ -119,7 +119,8 @@ def run(worker,ident):
                     job=store.job(ident);job['mask']=asset;job['qwen_input_count']=len(request['inputs']);store.save_job(job)
             atomic_write(folder/'request.json',json.dumps(request,ensure_ascii=False).encode('utf-8'))
             root=Path(__file__).resolve().parent
-            env={k:v for k,v in os.environ.items() if not any(x in k.upper() for x in ('API_KEY','TOKEN','SECRET'))}
+            from managed_child import child_environment
+            env=child_environment()
             env.update(HF_HUB_OFFLINE='1',TRANSFORMERS_OFFLINE='1',HF_HUB_DISABLE_TELEMETRY='1',PYTHONUTF8='1')
             store.qwen_session.unload()
             child=launch([machine['python'],'-I',str(getattr(store,'qwen_runner',root/'qwen_trial.py')),'--worker',str(folder/'request.json')],folder,root,env)

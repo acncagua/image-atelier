@@ -146,7 +146,12 @@ class Recovery(unittest.TestCase):
             try:
                 deadline=time.monotonic()+12
                 while time.monotonic()<deadline:
-                    ready2=json.loads((self.s.path/'owner-ready.json').read_text())
+                    try:
+                        ready2=json.loads((self.s.path/'owner-ready.json').read_text())
+                    except PermissionError:
+                        # Windows may still hold the file during the atomic replacement.
+                        time.sleep(.03)
+                        continue
                     if ready2['job']==new['id']:
                         if restart_handle is None:restart_handle=open_process(0x00100001,False,ready2['pid']);checked(restart_handle)
                         if self.manager.get(new['id'])['status']=='completed':break

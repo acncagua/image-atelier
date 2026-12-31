@@ -6,5 +6,7 @@
   "live": false,
   "openai_api_key": "",
   "openai_ca_store": "certifi",
+  "qwen_note": "Qwenはsetup-qwen-cloud.cmdで設定します。有料生成はWindows資格情報と対応単価がある接続先で利用できます。料金確認日・回収手順・発行元でのキー失効はdocs/QWEN_IMAGE_3_5_SETUP.mdを参照してください。通信・有料生成・MCP有料は初期OFFです。Windows資格情報を推奨します。平文ファイルを明示選択した場合だけ、保存後に表示される専用の項目名で次の例を置き換えます。",
+  "IA_QWEN_API_KEY_EXAMPLE": "",
   "strata_api_key": ""
 }

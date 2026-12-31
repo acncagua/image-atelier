@@ -81,11 +81,13 @@ class Worker:
     def tick(self):
         if self.state=='fault' or self.stop.is_set():return
         try:
-            queued=self.store.jobs(status='queued')
+            queued=[j for j in self.store.jobs(status='queued') if not j.get('cloud_async')]
             if queued:self.run(queued[-1]['id'])
         except Exception as error:self.fault(error)
 
     def run(self,ident):
+        if self.store.job(ident).get('cloud_async'):
+            return self.store.cloud.step(ident)
         with self.execution:
             if self.state=='fault' or self.stop.is_set():return
             job=None;attempted=False;started=time.time()
@@ -94,6 +96,11 @@ class Worker:
                 if job['status']!='queued':return
                 self.current=ident
                 p=job['params']
+                if p['provider']==core.qwen_cloud.PROVIDER or p['model']==core.qwen_cloud.MODEL:
+                    if (p['provider']!='mock' or p['model']!=core.qwen_cloud.MODEL
+                            or core.qwen_cloud.job_decision(self.store.path,job,'submit').state!='mock'):
+                        self.store.hold_cloud(job)
+                        return
                 if p['provider'] in ('qwen','comfyui'):
                     (comfy_backend if job.get('local_machine',{}).get('backend')=='comfyui' else qwen_backend).run(self,ident)
                     return
@@ -174,6 +181,8 @@ class Worker:
                 self.current=None
 
     def reprocess(self,ident):
+        if self.store.job(ident).get('cloud_async'):
+            return self.store.cloud.action(ident,'reprocess')
         # This path only decodes/saves local bytes. It cannot invoke either provider.
         with self.execution:
             try:return self._reprocess(ident)

@@ -139,7 +139,8 @@ def main():
     print('Trial directory:',directory,flush=True)
     if not args.run:print('No inference performed. Add --run to execute a new trial.');return 0
     from managed_child import launch
-    env={k:v for k,v in os.environ.items() if not any(x in k.upper() for x in ('API_KEY','TOKEN','SECRET'))}
+    from managed_child import child_environment
+    env=child_environment()
     env.update(HF_HUB_OFFLINE='1',TRANSFORMERS_OFFLINE='1',HF_HUB_DISABLE_TELEMETRY='1',PYTHONUTF8='1')
     child=launch([sys.executable,'-I',str(Path(__file__).resolve()),'--worker',str(file)],directory,ROOT,env)
     last=None;deadline=time.monotonic()+args.timeout;last_sample=0

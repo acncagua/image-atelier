@@ -6,17 +6,30 @@ from PIL import Image, ImageOps, ImageCms, ImageDraw, ImageFilter, ImageChops
 Image.MAX_IMAGE_PIXELS = 40_000_000
 SRGB = ImageCms.ImageCmsProfile(ImageCms.createProfile('sRGB')).tobytes()
 
+
+def pixel_info(image, source_mode):
+    """The working PNG is always RGBA. Describe the original channels separately."""
+    alpha=image.getchannel('A') if image.mode=='RGBA' else image.convert('RGBA').getchannel('A')
+    low,high=alpha.getextrema()
+    return dict(channels=source_mode,transparent=low<255,alpha_min=low,alpha_max=high,
+                semitransparent=low<255 and any(alpha.histogram()[1:255]))
+
+
+def source_info(raw, working):
+    with Image.open(io.BytesIO(raw)) as original:
+        return pixel_info(working,original.mode)
+
 def png(image):
     out = io.BytesIO()
     image.save(out, format='PNG', icc_profile=SRGB)
     return out.getvalue()
 
-def normalize(raw, *, gif_output=False):
+def normalize(raw, *, gif_output=False,cloud_input=False):
     with Image.open(io.BytesIO(raw)) as source:
         if gif_output:
             if source.format != 'GIF' or not source.is_animated:
                 raise ValueError('アニメーションGIFの応答を読み込めません。')
-        elif source.format not in ('PNG', 'JPEG', 'WEBP'):
+        elif source.format not in ('PNG', 'JPEG', 'WEBP') and not (cloud_input and source.format in ('GIF','BMP','TIFF')):
             raise ValueError('PNG / JPEG / WebP のみ読み込めます。')
         if source.width * source.height > 40_000_000:
             raise ValueError('入力は4,000万画素以下にしてください。')
@@ -58,6 +71,14 @@ def api_mask(mask):
     image = Image.new('RGBA', mask.size, (255,255,255,255))
     image.putalpha(ImageOps.invert(mask))
     return png(image)
+
+def edit_guide(original, mask):
+    """Tint only the selected pixels. The mask never becomes an API attachment."""
+    if original.size != mask.size or not mask.getbbox():
+        raise ValueError('編集範囲を元画像に塗ってください。')
+    overlay = Image.new('RGBA', original.size, (255, 0, 128, 0))
+    overlay.putalpha(mask.point(lambda value: value * 128 // 255))
+    return Image.alpha_composite(original.convert('RGBA'), overlay)
 
 def composite(original, result, mask, feather):
     if original.size != result.size or original.size != mask.size:

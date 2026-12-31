@@ -1,4 +1,5 @@
 export function forecastCost(jobs,p){
+ if(p.model==='qwen-image-3.5')return null;
  const gif=p.format==='gif';
  const keys=['model','quality','mode'];
  if(!gif||!p.gif_auto_size)keys.push('width','height');

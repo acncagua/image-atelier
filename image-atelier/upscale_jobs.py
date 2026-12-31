@@ -164,7 +164,8 @@ class UpscaleJobs:
             release_for_other_gpu(self.store)
             if not request['diagnose']:request['input']=str(self.store.file(job['params']['source_id']))
             atomic_write(directory/'request.json',json.dumps(request).encode())
-            env={k:v for k,v in os.environ.items() if not any(word in k.upper() for word in ('API_KEY','TOKEN','SECRET'))}
+            from managed_child import child_environment
+            env=child_environment()
             env.update(PYTHONUTF8='1',HF_HUB_OFFLINE='1',TRANSFORMERS_OFFLINE='1')
             self.process=launch([job['machine']['python'],'-I',str(self.runner),str(directory/'request.json')],directory,ROOT,env)
             with self.lock:

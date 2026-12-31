@@ -28,3 +28,24 @@ export function elapsedText(job,now=Date.now()){
  if(['queued','sending'].includes(job.status)&&Number.isFinite(job.started))return Math.max(0,Math.floor(now/1000-job.started))+'秒';
  return '時間未記録';
 }
+
+export function pixelLabel(pixels){
+ if(!pixels)return '';
+ const {channels,transparent,semitransparent,alpha_max}=pixels;
+ const state=!transparent?'透過なし':alpha_max===0?'全透明':semitransparent?'半透明あり':'透過あり';
+ return channels+' · '+state;
+}
+
+export function stageLabel(asset){
+ const line=asset.lineage;
+ if(!line)return asset.name;
+ const stage=line.step===0?'最初の画像':`編集 ${line.step}`;
+ return stage+' · '+(asset.kind==='composite'?'合成':'出力')+' '+(line.index+1)+' · '+asset.id.slice(0,6);
+}
+
+export function seriesOutputs(jobs,asset){
+ const series=asset.lineage?.series_id;
+ if(!series)return [];
+ return jobs.flatMap(job=>job.outputs||[]).filter(item=>item.lineage?.series_id===series)
+  .sort((a,b)=>a.lineage.step-b.lineage.step);
+}

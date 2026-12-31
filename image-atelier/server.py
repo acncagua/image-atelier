@@ -1,4 +1,3 @@
-from billing import usage_summary
 import qwen_backend
 import comfy_backend
 from pe_jobs import PEJobs
@@ -14,7 +13,7 @@ import httpx
 from contextlib import asynccontextmanager
 from pathlib import Path
 from fastapi import FastAPI, Request, HTTPException
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
 from json_routes import PrimitiveJSONRoute
@@ -23,6 +22,9 @@ from persistence import now, safe_id
 from imaging import normalize, png
 from PIL import Image, ImageOps
 from local_config import api_key
+import qwen_cloud
+import qwen_cloud_billing as cloud_billing
+import mcp_bridge
 from openai_http import OpenAICertificateError, openai_client
 from upscale_jobs import UpscaleJobs
 from upscale_geometry import plan as upscale_plan
@@ -44,10 +46,21 @@ def enable_fault_diagnostics(folder):
         faulthandler.enable(all_threads=True)
         return None
 
-def create_app(data_path=None, run_worker=True, mock_gate=None, port=18791, gpu_runner=None, qwen_runner=None, pe_runner=None):
+def create_app(data_path=None, run_worker=True, mock_gate=None, port=18791, gpu_runner=None, qwen_runner=None, pe_runner=None, *, qwen_live=False, qwen_mcp_live=False):
     store=Store(data_path or ROOT/'data')
     if qwen_runner is not None:store.qwen_runner=Path(qwen_runner)
     token=secrets.token_urlsafe(32)
+    # Only an explicit host decision can open the paid UI. No activation by a draft or POST.
+    live_ui=qwen_live is True and mock_gate is None
+    live_mcp=qwen_mcp_live is True and mock_gate is None
+    if live_ui or live_mcp:
+        store.cloud.access=lambda job: {'ui':live_ui,'mcp':live_mcp}.get(job['cloud_binding']['origin'],False)
+        store.cloud.budget=lambda job:job.get('initial_reservation',0)>0
+
+    def require_local_ui(request):
+        if (request.headers.get('sec-fetch-site')!='same-origin' or
+                request.headers.get('origin')!='http://'+request.headers.get('host','')):
+            raise HTTPException(403,'IAのローカル画面から操作してください。')
     worker=Worker(store,mock_gate=mock_gate)
     gpu=UpscaleJobs(store,runner=gpu_runner)
     pe=PEJobs(store,runner=pe_runner)
@@ -68,18 +81,29 @@ def create_app(data_path=None, run_worker=True, mock_gate=None, port=18791, gpu_
         try:store.recover()
         except Exception as error:worker.fault(error)
         gpu.recover()
-        if run_worker: worker.thread.start()
+        if run_worker:
+            worker.thread.start()
+            store.cloud.thread.start()
         if run_worker: gpu.thread.start();pe.thread.start()
-        yield
+        with mcp_bridge.local_channel() as channel:
+            app.state.mcp_channel=channel
+            try:
+                yield
+            finally:
+                app.state.mcp_channel=None
         worker.stop.set()
+        store.cloud.stop.set()
         pe.shutdown()
         gpu.shutdown()
-        if run_worker: worker.thread.join()
+        if run_worker:
+            worker.thread.join()
+            store.cloud.thread.join()
         store.qwen_session.unload()
         if lock_file: lock_file.close()
     app=FastAPI(lifespan=lifespan,docs_url=None,redoc_url=None,openapi_url=None)
     app.router.route_class=PrimitiveJSONRoute
     app.state.store=store
+    app.state.mcp_channel=None
     app.state.token=token
     app.state.worker=worker
     app.state.gpu=gpu
@@ -119,7 +143,7 @@ def create_app(data_path=None, run_worker=True, mock_gate=None, port=18791, gpu_
         return JSONResponse({'detail':'履歴DBを読み書きできません。ワーカーを一時停止しました。'},status_code=503)
 
     @app.get('/api/worker/health')
-    def worker_health(): return worker.health()
+    def worker_health(): return {**worker.health(),'cloud_fault':store.cloud.fault}
 
     @app.post('/api/worker/resume')
     def worker_resume(): return worker.resume()
@@ -151,8 +175,8 @@ def create_app(data_path=None, run_worker=True, mock_gate=None, port=18791, gpu_
         except Exception: raise ValueError('JSONの形式が不正です。')
 
     @app.get('/api/bootstrap')
-    def bootstrap():
-        try:key_set=bool(api_key()) if mock_gate is None else False;config_error=None
+    def bootstrap(no_credentials:bool=False):
+        try:key_set=bool(api_key()) if mock_gate is None and not no_credentials else False;config_error=None
         except ValueError:key_set=False;config_error='APIキー設定ファイルを読み込めません。ローカル設定を確認してください。'
         return {'token':token,'capabilities':CAP,'settings':store.settings(),'key_set':key_set,'config_error':config_error,'roles':ROLES,'test_mode':mock_gate is not None,'sketch_available':True}
 
@@ -171,7 +195,34 @@ def create_app(data_path=None, run_worker=True, mock_gate=None, port=18791, gpu_
         p=await body(request)
         try: raw=base64.b64decode(p['data'].split(',')[-1],validate=True)
         except Exception: raise ValueError('画像データが不正です。')
-        return store.asset(raw,p.get('name','image'))
+        return store.asset(raw,p.get('name','image'),cloud_input=p.get('cloud_input') is True)
+
+    @app.get('/api/mcp/qwen')
+    def mcp_info():
+        channel=app.state.mcp_channel
+        if not channel:raise HTTPException(503,'MCP接続の準備中です。')
+        return {'channel':channel[0],**mcp_bridge.capabilities(store,live_mcp,mock_gate is not None)}
+
+    @app.post('/api/mcp/qwen')
+    async def mcp_qwen(request:Request):
+        channel=app.state.mcp_channel
+        if (not channel or request.headers.get('origin') or
+                not secrets.compare_digest(request.headers.get('x-atelier-mcp',''),channel[1])):
+            raise HTTPException(403,'MCP専用の接続が必要です。')
+        return await run_in_threadpool(mcp_bridge.handle,store,await body(request),live_mcp,mock_gate is not None)
+
+    @app.get('/api/qwen-cloud/status')
+    def cloud_status():
+        return qwen_cloud.status(store.path, mock_gate is not None, live_ui=live_ui,
+                                 live_mcp=live_mcp, fault=store.cloud.fault)
+
+    @app.post('/api/qwen-cloud/connection-check')
+    async def cloud_check(request: Request):
+        if mock_gate is not None:
+            raise ValueError('隔離試験環境では外部通信を行いません。')
+        expected=await body(request,512)
+        return {'message':await run_in_threadpool(qwen_cloud.check,store.path,expected,
+                                                  origin='api',explicit=True)}
 
     @app.post('/api/connection-check')
     def connection_check():
@@ -193,9 +244,7 @@ def create_app(data_path=None, run_worker=True, mock_gate=None, port=18791, gpu_
     @app.get('/api/assets/{ident}')
     def meta(ident:str):
         if mock_gate is not None and app.state.test_asset_fault:raise HTTPException(503,'試験用の一時的な画像取得障害です。')
-        result=store.meta(ident)
-        if not store.file(ident).is_file():raise AssetNotFound('画像ファイルが見つかりません。')
-        return result
+        return store.describe(ident)
 
     @app.get('/api/assets/{ident}/image')
     def image(ident:str,animation:bool=False):
@@ -328,6 +377,24 @@ def create_app(data_path=None, run_worker=True, mock_gate=None, port=18791, gpu_
     @app.post('/api/upscale/jobs/{ident}/save')
     def upscale_save(ident:str):return gpu.retry_save(ident)
 
+    @app.post('/api/qwen-cloud/preview')
+    async def cloud_preview(request:Request):
+        data=await body(request)
+        if not isinstance(data,dict):
+            raise ValueError('送信条件の形式を確認してください。')
+        origin='ui' if request.headers.get('origin') else 'api'
+        prepared=await run_in_threadpool(store.cloud.preview,data,origin)
+        if 'image_index' in data:
+            return Response(prepared.preview(data['image_index']),media_type='image/png',
+                            headers={'X-Atelier-Fingerprint':prepared.fingerprint})
+        warning=None
+        try:
+            cloud_billing.check_budget(store,qwen_cloud.PROVIDER,prepared.manifest['quote']['amount'])
+        except ValueError as error:
+            warning=str(error)
+        return {**prepared.manifest,'fingerprint':prepared.fingerprint,'thumbnails':prepared.thumbnails,
+                'budget_warning':warning}
+
     @app.post('/api/jobs')
     async def submit(request:Request):
         p=await body(request)
@@ -336,10 +403,31 @@ def create_app(data_path=None, run_worker=True, mock_gate=None, port=18791, gpu_
         if worker.health()['state']=='fault':raise HTTPException(503,'ワーカー障害中です。復旧後に登録を確認してください。')
         if mock_gate is not None and p.get('provider')!='mock' and not (p.get('provider') in ('qwen','comfyui') and qwen_runner is not None):raise HTTPException(403,'テスト環境はモックのみです。')
         if p.get('model') in comfy_backend.MODELS and store.vram.config()['enabled']:await run_in_threadpool(store.vram.status)
-        return store.submit(p)
+        # Both local clients have the same privileges. MCP cannot be asserted in JSON.
+        origin='ui' if request.headers.get('origin') else 'api'
+        if p.get('model')==qwen_cloud.MODEL:
+            if p.get('provider')==qwen_cloud.PROVIDER and ('origin' in p or 'cloud_binding' in p):
+                raise HTTPException(403,'依頼元は指定できません。')
+            if store.cloud.fault:raise HTTPException(503,'Qwenのワーカーを確認してください。')
+            if p.get('provider')==qwen_cloud.PROVIDER and live_ui:
+                require_local_ui(request)
+                job=await run_in_threadpool(store.cloud.register,p,origin='ui',confirmation=p.get('confirmation'))
+            elif p.get('provider')=='mock' and 'confirmation' in p:
+                job=await run_in_threadpool(store.cloud.register,p,origin=origin,confirmation=p['confirmation'])
+            else:
+                job=await run_in_threadpool(store.submit,p,origin=origin)
+        else:
+            job=store.submit(p,origin=origin)
+        return expose_job(job) if 'cloud_binding' in job else job
 
     def expose_job(job):
-        return {**{k:v for k,v in job.items() if k!='local_machine'},'recovery':store.stored_response(job['id']) is not None or (job['params']['provider']=='qwen' and qwen_backend.available(store,job))}
+        if job.get('cloud_async'):
+            return store.cloud.public(job)
+        return {**{k:v for k,v in job.items() if k not in ('local_machine','cloud_binding','task_id')},'recovery':store.stored_response(job['id']) is not None or (job['params']['provider']=='qwen' and qwen_backend.available(store,job))}
+
+    def check_job_origin(request,job):
+        if job.get('cloud_binding',{}).get('origin')=='mcp':
+            require_local_ui(request)
 
     @app.get('/api/jobs')
     def jobs(since:str|None=None):
@@ -355,30 +443,48 @@ def create_app(data_path=None, run_worker=True, mock_gate=None, port=18791, gpu_
 
     @app.get('/api/jobs/{ident}/recovery')
     def recovery(ident:str):
+        safe_id(ident)
+        if store.job(ident).get('cloud_async'):raise ValueError('Qwenの保存済み画像はローカル再処理で回収してください。')
         file=store.response_file(ident)
         if file is None:raise ValueError('回収用の応答記録がありません。')
         return FileResponse(file,media_type='application/octet-stream',filename='response_'+ident+'.json')
 
     @app.get('/api/jobs/{ident}/error-response')
     def error_response(ident:str):
+        safe_id(ident)
+        if store.job(ident).get('cloud_async'):raise HTTPException(404,'Qwenの生応答は保存しません。')
         file=store.error_response_file(ident)
         if file is None:raise HTTPException(404,'保存済みのHTTPエラー応答がありません。')
         return FileResponse(file,media_type='application/octet-stream',filename='http_error_'+ident+'.bin')
 
     @app.post('/api/jobs/{ident}/reprocess')
-    def reprocess(ident:str):
+    def reprocess(ident:str,request:Request):
         safe_id(ident)
+        existing=store.job(ident)
+        check_job_origin(request,existing)
+        if existing.get('cloud_async'):
+            return expose_job(store.cloud.action(ident,'reprocess'))
         if worker.current is not None:raise HTTPException(409,'実行中の処理が完了してから再処理してください。')
-        return worker.reprocess(ident)
+        job=worker.reprocess(ident)
+        return expose_job(job) if 'cloud_binding' in job else job
+
+    @app.post('/api/jobs/{ident}/cloud-resume')
+    def cloud_resume(ident:str,request:Request):
+        safe_id(ident)
+        check_job_origin(request,store.job(ident))
+        return expose_job(store.cloud.action(ident,'resume'))
 
     @app.post('/api/jobs/{ident}/cancel')
-    def cancel(ident:str):
+    def cancel(ident:str,request:Request):
         existing=store.job(ident)
+        check_job_origin(request,existing)
+        if existing.get('cloud_async'):
+            return expose_job(store.cloud.action(ident,'cancel'))
         if existing.get('local_machine',{}).get('backend')=='comfyui':return expose_job(comfy_backend.cancel(store,ident))
         if existing['params']['provider']=='qwen':return expose_job(qwen_backend.cancel(store,ident))
         job=store.update_queued(ident,{'status':'cancelled','reserved':0,'message':'待機取消'})
         if job is None:raise ValueError('取消できるのは待機中だけです。送信済み処理の課金は取り消せません。')
-        return job
+        return expose_job(job) if 'cloud_binding' in job else job
 
     @app.post('/api/output-folder/open')
     async def open_output_folder(request:Request):
@@ -397,13 +503,27 @@ def create_app(data_path=None, run_worker=True, mock_gate=None, port=18791, gpu_
     async def export(request:Request): return {'path':store.export((await body(request))['id'])}
 
     @app.get('/api/usage-summary')
-    def usage():return usage_summary(store.jobs(),store.settings())
+    def usage():return cloud_billing.report(store.jobs(),store.settings())
+
+    @app.post('/api/qwen-cloud/settlements')
+    def settlements(request:Request):
+        require_local_ui(request)
+        return [{**cloud_billing.record(j),'can_resume':store.cloud.public(j)['can_resume']}
+                for j in store.jobs() if cloud_billing.eligible(j)]
+
+    @app.post('/api/qwen-cloud/settlements/{ident}')
+    async def settle_job(ident:str,request:Request):
+        require_local_ui(request)
+        return await run_in_threadpool(cloud_billing.resolve,store,ident,await body(request,4096))
 
     @app.post('/api/settings')
     async def settings(request:Request):
         p=await body(request)
         current=store.settings()
         config={'limit_mode':p.get('limit_mode','notify'),'budget_period':p.get('budget_period','day'),'output':str(p.get('output',current['output'])),'budget':float(p['budget']),'reservation':float(p['reservation']),'live':p['live'] is True}
+        config['cloud_limits']=cloud_billing.limits(p.get('cloud_limits',current['cloud_limits']))
+        if config['cloud_limits']['total']['mode']=='stop' and config['reservation']<=0:
+            raise ValueError('合計予算で停止する場合はOpenAIの仮計上額を指定してください。')
         for key in OUTPUT_FIELDS.values():
             # Older clients still send just output; apply that common path to all categories.
             fallback=config['output'] if 'output' in p and not any(k in p for k in OUTPUT_FIELDS.values()) else current[key]
@@ -448,4 +568,4 @@ def create_app(data_path=None, run_worker=True, mock_gate=None, port=18791, gpu_
 if __name__=='__main__':
     native_crash_log=enable_fault_diagnostics(ROOT/'data')
     import uvicorn
-    uvicorn.run(create_app(),host='127.0.0.1',port=18791,access_log=False)
+    uvicorn.run(create_app(qwen_live=True,qwen_mcp_live=True),host='127.0.0.1',port=18791,access_log=False)

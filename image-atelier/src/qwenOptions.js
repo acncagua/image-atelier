@@ -1,4 +1,5 @@
 import {localSpec,isLocalModel,localOutputSize,sdxlHiresEnabled} from './localModels.js';
+import {CLOUD,hasGuide} from './qwenCloudOptions.js';
 import {sketchEnabled,validSketchColor} from './sketch.js';
 import {loraProblem} from './loraOptions.js';
 export const QWEN_MODEL='Qwen-Image-2.1';
@@ -31,4 +32,8 @@ export function qwenProblem(p,target=null){
  return '';
 }
 
-export function referenceLimit(p){const spec=localSpec(p.model);return spec?(spec.references?spec.max_images-(p.mode==='generate'?0:1)-(p.mode==='inpaint'&&spec.family==='qwen'?1:0):0):(p.mode==='generate'&&!(p.format==='gif'&&p.target)?8:7);}
+export function referenceLimit(p){
+ if(p.model===CLOUD)return p.mode==='generate'?10:hasGuide(p)?8:9;
+ const spec=localSpec(p.model);
+ return spec?(spec.references?spec.max_images-(p.mode==='generate'?0:1)-(p.mode==='inpaint'&&spec.family==='qwen'?1:0):0):(p.mode==='generate'&&!(p.format==='gif'&&p.target)?8:7);
+}

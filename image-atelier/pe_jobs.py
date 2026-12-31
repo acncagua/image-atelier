@@ -114,7 +114,8 @@ class PEJobs:
                     atomic_write(folder/'mask.png',png(mask.convert('RGB')))
                     request['inputs'].append(str(folder/'mask.png'))
             atomic_write(folder/'request.json',json.dumps(request,ensure_ascii=False).encode('utf-8'))
-            env={k:v for k,v in os.environ.items() if not any(x in k.upper() for x in ('API_KEY','TOKEN','SECRET'))}
+            from managed_child import child_environment
+            env=child_environment()
             env.update(HF_HUB_OFFLINE='1',TRANSFORMERS_OFFLINE='1',HF_HUB_DISABLE_TELEMETRY='1',PYTHONUTF8='1')
             child=launch([j['machine']['python'],'-I',str(self.runner),str(folder/'request.json')],folder,Path(__file__).resolve().parent,env)
             deadline=time.monotonic()+900;last_phase=None

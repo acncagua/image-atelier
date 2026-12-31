@@ -1,4 +1,5 @@
 import {localModels} from './localModels.js';
+import {CLOUD} from './qwenCloudOptions.js';
 import {validSketchColor} from './sketch.js';
 import {restorePromptModes} from './promptEditorMode.js';
 import {loraProblem} from './loraOptions.js';
@@ -15,10 +16,21 @@ export function recoverDraft(saved,defaults){
   if(typeof value!==typeof defaults[key]||(typeof value==='number'&&!Number.isFinite(value))){warnings.push('不正な設定 '+key+' を既定値で表示します。');continue;}
   payload.p[key]=value;
  }
- for(const [key,allowed] of Object.entries({mode:['generate','polish','inpaint','upscale'],provider:['mock','openai','qwen','comfyui'],model:[...Object.keys(capabilities.models),...Object.keys(localModels)],quality:['low','medium','high','xhigh','max','auto'],format:[...capabilities.formats,'gif']})){
+ for(const [key,allowed] of Object.entries({mode:['generate','polish','inpaint','upscale'],provider:['mock','openai','qwen','comfyui','qwen_cloud'],model:[CLOUD,...Object.keys(capabilities.models),...Object.keys(localModels)],quality:['low','medium','high','xhigh','max','auto'],format:[...capabilities.formats,'gif']})){
   if(!allowed.includes(payload.p[key])){warnings.push('未対応の設定 '+key+' を原データに保持しました。');payload.p[key]=defaults[key];}
  }
  payload.p=normalizeImageFormat(payload.p);
+ if(payload.p.model===CLOUD||payload.p.provider==='qwen_cloud')payload.p.provider='mock';
+ if(payload.p.model===CLOUD)payload.p.format='png';
+ if('cloudEdit' in defaults){
+  if(!['normal','strict','multi','rgba'].includes(payload.p.cloudEdit)){
+   warnings.push('編集方式を確認してください。');payload.p.cloudEdit='normal';payload.p.cloudRefs=false;
+  }
+  if(!/^#[a-f0-9]{6}$/i.test(payload.p.cloudMatte)){
+   payload.p.cloudMatte='#ffffff';payload.p.cloudMatteFor='';
+  }
+ }
+ if(!['off','auto','agent','direct'].includes(payload.p.cloudExtend)&&'cloudExtend' in defaults)payload.p.cloudExtend='auto';
  for(const [key,limits] of Object.entries(gifLimits)){
   const value=payload.p[key];
   if(value!==undefined&&(!Number.isInteger(value)||value<limits.min||value>limits.max||(key==='frame_duration_ms'&&value%10))){
@@ -34,7 +46,7 @@ export function recoverDraft(saved,defaults){
   payload[key]=values.filter(validStroke);
   if(!Array.isArray(saved[key])||payload[key].length!==values.length)warnings.push('不正・旧形式の '+key+' を原データに保持しました。');
  }
- payload.refs=(Array.isArray(saved.refs)?saved.refs:[]).filter(r=>r&&typeof r.id==='string'&&['face','body','style','outfit','reference'].includes(r.role)).map(r=>({...r,person:typeof r.person==='string'?r.person:''}));
+ payload.refs=(Array.isArray(saved.refs)?saved.refs:[]).filter(r=>r&&typeof r.id==='string'&&['face','body','style','outfit','reference','background','pose','composition','lighting','palette'].includes(r.role)).map(r=>({...r,person:typeof r.person==='string'?r.person:''}));
  if(payload.refs.length!==(saved.refs?.length||0))warnings.push('不正な参照資料を原データに保持しました。');
  payload.pan=Array.isArray(saved.pan)&&saved.pan.length===2&&saved.pan.every(Number.isFinite)?saved.pan:[0,0];
  payload.zoom=Number.isFinite(saved.zoom)?saved.zoom:0;

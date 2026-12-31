@@ -11,8 +11,9 @@ $wtArgs = @()
 foreach ($service in $services) {
     if (!(Test-Path -LiteralPath $service.Batch)) { throw "Batch file not found: $($service.Batch)" }
     if ($wtArgs.Count) { $wtArgs += ';' }
-    # Start-Process joins arguments with spaces: keep actual quotes around titles.
+    # Keep actual quotes around titles and batch paths.
     $wtArgs += @('new-tab', '--title', ('"' + $service.Title + '"'), 'cmd.exe', '/k', ('"' + $service.Batch + '"'))
 }
 if ($PreviewOnly) { $wtArgs -join ' '; exit 0 }
-Start-Process -FilePath 'wt.exe' -ArgumentList $wtArgs
+. (Join-Path $PSScriptRoot 'child-process.ps1')
+Start-AtelierChild -Executable (Get-Command wt.exe -CommandType Application).Source -Arguments ($wtArgs -join ' ') -Gpu

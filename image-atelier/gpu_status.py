@@ -52,7 +52,8 @@ def local_server_instance(url):
 
 def inventory():
     try:
-        env={k:v for k,v in os.environ.items() if not any(word in k.upper() for word in ('API_KEY','TOKEN','SECRET'))}
+        from managed_child import child_environment
+        env=child_environment()
         r=subprocess.run(['nvidia-smi','--query-gpu=index,uuid,name,pci.bus_id,memory.total,memory.free','--format=csv,noheader,nounits'],capture_output=True,text=True,timeout=5,check=True,env=env,creationflags=subprocess.CREATE_NO_WINDOW if os.name=='nt' else 0)
         values=[]
         for row in csv.reader(io.StringIO(r.stdout)):

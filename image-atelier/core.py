@@ -1,5 +1,9 @@
 from billing import usage_summary
 import local_models
+import edit_lineage
+import qwen_cloud
+from qwen_cloud_backend import CloudJobs
+import qwen_cloud_billing as cloud_billing
 from output_paths import FIELDS as OUTPUT_FIELDS,category_for_mode
 from strata_client import DEFAULTS as STRATA_DEFAULTS
 import qwen_session
@@ -22,11 +26,15 @@ import httpx
 from local_config import api_key
 from openai_http import openai_client
 from persistence import atomic_write, publish_new, migrate, now, safe_id
-from imaging import normalize, png, mask_image, api_mask, composite
+from imaging import normalize, png, mask_image, api_mask, composite, source_info
 
 ROOT = Path(__file__).resolve().parent
 CAP = json.loads((ROOT / 'capabilities.json').read_text('utf-8'))
 ROLES = {'reference':'人物のリファレンス資料（三面図・多方向）','face':'顔立ちのみ。肌の塗り・光は編集対象に合わせる', 'body':'体型・髪型・全体の特徴', 'style':'色・肌・陰影・線・塗りの質感', 'outfit':'衣装・小物の形と配色'}
+ROLES.update(background='背景',pose='ポーズ',composition='構図',lighting='光源・照明',palette='配色')
+EN_ROLES = dict(reference='multiple views of one character',face='face only',body='body and hair',
+                style='visual style',outfit='clothes and accessories',background='background',
+                pose='pose',composition='composition',lighting='lighting',palette='color palette')
 
 def usage_cost(usage):
     """Only calculate when the returned token breakdown is unambiguous."""
@@ -63,6 +71,26 @@ def reference_instructions(p):
             for index,ref in enumerate(input_references(p)) if ref['role']=='reference']
 
 def prompt_for(p):
+    if p.get('model')==qwen_cloud.MODEL:
+        english=p.get('role_language')=='en'
+        lines=[]
+        if uses_target(p):
+            lines.append('Image 1: base image.' if english else '画像1: 編集対象。')
+        if p.get('guide_from_mask'):
+            lines.append('Image 2: use the pink overlay only to locate the edit on Image 1. Do not reproduce the overlay. Preserve the rest of Image 1.'
+                         if english else '画像2: ピンクの着色部分は画像1の編集範囲を示すガイドです。着色は描き込まず、画像1の範囲外は維持してください。')
+        elif p.get('guide_id'):
+            lines.append('Image 2: editing guide.' if english else '画像2: 編集範囲のガイド。')
+        for i,ref in enumerate(input_references(p),len(lines)+1):
+            if ref.get('role') not in ROLES:raise ValueError('資料の役割が不正です。')
+            role=(EN_ROLES if english else ROLES)[ref['role']]
+            person=ref.get('person','')
+            lines.append(f"{'Image ' if english else '画像'}{i}: {role}"+(f" ({person})" if person else ''))
+        if p.get('reference_sheets'):
+            lines.append('Views on each reference sheet depict one person.' if english else '三面図の複数の人物像は同一人物です。')
+        lines.append(p.get('change',''))
+        if p.get('keep'):lines.append(('Preserve: ' if english else '維持すること: ')+p['keep'])
+        return '\n\n'.join(lines).strip()
     extra=reference_instructions(p)
     if local_models.is_local(p.get('model')):
         return '\n\n'.join([p.get('change',''),*extra]).strip() if extra else p.get('change','')
@@ -100,6 +128,13 @@ def canonical_input(p):
               'model':'','quality':'medium','width':1920,'height':1088,'format':'png','n':1,
               'strokes':[],'composite':False,'feather':0}
     result={k:copy.deepcopy(p.get(k,v)) for k,v in defaults.items()}
+    if result['provider']==qwen_cloud.PROVIDER and result['model']!=qwen_cloud.MODEL:
+        raise ValueError('Qwen Cloudへの実送信は無効です。')
+    if result['model']==qwen_cloud.MODEL:
+        result.update(qwen_cloud.validated_options(p))
+        result['role_language']=p.get('role_language','ja')
+        if result['role_language'] not in ('ja','en'):raise ValueError('役割説明の言語が不正です。')
+        result.pop('quality')
     result['refs']=[{'id':r['id'],'role':r['role'],'person':r.get('person','')} for r in result['refs']]
     result['strokes']=[{'width':float(r['width']),'erase':bool(r.get('erase',False)),
                        'points':[[float(x),float(y)] for x,y in r['points']],
@@ -123,8 +158,11 @@ def canonical_input(p):
     return result
 
 
-def fingerprint(p):
-    return hashlib.sha256(json.dumps(canonical_input(p),sort_keys=True,allow_nan=False).encode()).hexdigest()
+def fingerprint(p, binding=None):
+    data = canonical_input(p)
+    if binding is not None and data['model'] == qwen_cloud.MODEL:
+        data['cloud'] = {k: binding[k] for k in ('mode', 'origin', 'connection')}
+    return hashlib.sha256(json.dumps(data,sort_keys=True,allow_nan=False).encode()).hexdigest()
 
 class Store:
     def __init__(self, path):
@@ -135,6 +173,7 @@ class Store:
         self.gpu_execution = threading.RLock()
         self.qwen_session = qwen_session.Session(self)
         self.asset_lock = threading.RLock()
+        self.export_lock = threading.Lock()
         # A cursor belongs to this server lifetime. Missed/expired cursors get
         # a fresh snapshot, including after a restart. No history is discarded.
         self._job_changes = deque([(uuid.uuid4().hex, None)], maxlen=512)
@@ -146,12 +185,14 @@ class Store:
         self.db.execute("CREATE INDEX IF NOT EXISTS jobs_status ON jobs(json_extract(body,'$.status'))")
         from vram_manager import VRAMManager
         self.vram=VRAMManager(self)
+        self.cloud=CloudJobs(self)
 
     def settings(self):
         with self.lock:
             row = self.db.execute("SELECT body FROM settings WHERE id='config'").fetchone()
         settings={'output':str(ROOT/'output'),'budget':5,'reservation':0.5,'live':False,'limit_mode':'notify','budget_period':'day',**(json.loads(row[0]) if row else {})}
         for key in OUTPUT_FIELDS.values():settings.setdefault(key,settings['output'])
+        settings['cloud_limits']=cloud_billing.limits(settings.get('cloud_limits',{}))
         settings['strata']={**STRATA_DEFAULTS,**settings.get('strata',{})}
         return settings
 
@@ -160,7 +201,7 @@ class Store:
             self.db.execute('INSERT OR REPLACE INTO settings VALUES (?,?)', ('config',json.dumps(data)))
             self.db.commit()
 
-    def asset(self, raw, name='image', parent=None, kind='input', identity=None, operation=None, output_category=None, gif_output=False):
+    def asset(self, raw, name='image', parent=None, kind='input', identity=None, operation=None, output_category=None, gif_output=False, cloud_input=False, producer=None):
         if kind == 'input' and len(raw) > CAP['max_file_bytes']:
             raise ValueError('ファイルは20MB以下にしてください。')
         ident=uuid.uuid5(uuid.NAMESPACE_URL,identity).hex if identity else uuid.uuid4().hex
@@ -168,13 +209,23 @@ class Store:
             with self.lock:
                 row=self.db.execute('SELECT meta FROM assets WHERE id=?',(ident,)).fetchone()
             if row:return json.loads(row[0])
-            image=normalize(raw,gif_output=True) if gif_output else normalize(raw)
+            if cloud_input:
+                try:
+                    image=normalize(raw,cloud_input=True)
+                except (Image.DecompressionBombError,OSError,SyntaxError,ValueError,TypeError,OverflowError):
+                    raise ValueError('入力を静止画に変換できません。4,000万画素以下の対応形式を選んでください。') from None
+            else:
+                image=normalize(raw,gif_output=True) if gif_output else normalize(raw)
             folder=self.path/'assets'/ident
             folder.mkdir(exist_ok=True)
             atomic_write(folder/'original.bin',raw)
             atomic_write(folder/'image.png',png(image))
             meta={'id':ident,'name':name[:240],'width':image.width,'height':image.height,
                   'parent':parent,'kind':kind,'sha256':hashlib.sha256(raw).hexdigest()}
+            if producer:
+                meta['lineage']=edit_lineage.output(self,ident,parent,producer)
+            if producer or cloud_input:
+                meta['pixels']=source_info(raw,image)
             if gif_output:meta['format']='gif'
             if output_category is not None:
                 if output_category not in OUTPUT_FIELDS:raise ValueError('保存先の区分が不正です。')
@@ -228,6 +279,18 @@ class Store:
     def file(self, ident):
         self.meta(ident)
         return self.path/'assets'/ident/'image.png'
+
+    def describe(self, ident):
+        meta=self.meta(ident)
+        file=self.file(ident)
+        if not file.is_file():raise AssetNotFound('画像ファイルが見つかりません。')
+        if 'pixels' not in meta:
+            original=file.with_name('original.bin')
+            if original.is_file():
+                meta['pixels']=source_info(original.read_bytes(),normalize(file.read_bytes()))
+        if 'lineage' not in meta and meta['kind'] in ('raw','composite'):
+            meta['lineage']=edit_lineage.ancestry(self,meta)
+        return meta
 
     def output_file(self, ident):
         if self.meta(ident).get('format')=='gif':
@@ -284,7 +347,14 @@ class Store:
 
     def recover(self,cancel_queued=True):
         for job in self.jobs():
+            if job.get('cloud_async'):
+                if cancel_queued:
+                    self.cloud.recover(job)
+                continue
             if job['status']=='queued' and not cancel_queued:continue
+            if job['params']['provider']==qwen_cloud.PROVIDER and job['status'] in ('sending','queued'):
+                self.hold_cloud(job)
+                continue
             if job['status'] in ('sending','queued'):
                 job['status'] = 'unknown' if job['status']=='sending' else 'cancelled'
                 job['message'] = '再起動を検出。自動再送していません。'
@@ -294,14 +364,37 @@ class Store:
                 # Migrate old completed jobs using their recorded estimate, not today's prices.
                 self.save_job(job)
 
-    def submit(self, p):
+    def hold_cloud(self, job):
+        if job.get('task_id'):
+            job.update(status='unknown', phase='recovery_hold',
+                       message='回収を保留中です。元の接続設定と回収期限を確認してください。再送しません。')
+        elif job['status']=='sending':
+            job.update(status='unknown', phase='acceptance_unknown', message='受付不明のため再送しません。')
+        else:
+            job.update(status='unknown', phase='review_required',message='実行条件の再確認が必要です。送信していません。')
+        self.save_job(job)
+
+    def insert_job(self,job):
+        with self.lock:
+            with self.db:
+                self.db.execute('INSERT INTO jobs VALUES (?,?,?)',
+                                (job['id'],job['fingerprint'],json.dumps(job,ensure_ascii=False)))
+            self._job_changes.append((uuid.uuid4().hex,job['id']))
+
+    def submit(self, p, *, origin='api'):
+        if p.get('model')==qwen_cloud.MODEL and p.get('provider')=='mock':
+            return self.cloud.register(p,origin=origin)
         with self.lock:
             safe_id(p['id'])
-            p={**canonical_input(p),'id':p['id']}
             existing = self.db.execute('SELECT body FROM jobs WHERE id=?',(p['id'],)).fetchone()
+            if p.get('model')==qwen_cloud.MODEL or p.get('provider')==qwen_cloud.PROVIDER:
+                if existing:
+                    raise JobConflict('同じジョブIDで実行モードを変更できません。')
+                raise ValueError('Qwen Cloudへの実送信は無効です。モックを明示してください。')
+            p={**canonical_input(p),'id':p['id']}
             if existing:
                 job=json.loads(existing[0])
-                if fingerprint(job['params'])!=fingerprint(p):
+                if job.get('cloud_async') or fingerprint(job['params'])!=fingerprint(p):
                     raise JobConflict('同じジョブIDで異なる入力は登録できません。新しく実行する場合は新しいIDが必要です。')
                 return job
             is_local=local_models.is_local(p['model']) or p['provider'] in ('qwen','comfyui')
@@ -363,6 +456,9 @@ class Store:
             if p['provider']=='openai':
                 if not settings['live'] or not api_key():
                     raise ValueError('APIキーのローカル設定と設定画面の実API有効化が必要です。')
+                cloud_billing.check_budget(self,'openai',settings['reservation']*p['n'])
+                if settings['cloud_limits']['total']['mode']=='stop':
+                    reserved=settings['reservation']*p['n']
                 if settings['limit_mode']=='stop':
                     reserved=settings['reservation']*p.get('n',1)
                     accounted=usage_summary(self.jobs(),settings)['limit_accounted']
@@ -381,9 +477,7 @@ class Store:
                     context=enhancement['params'].get('context')
                     if (context is not None and context!=input_context(p)) or (context is None and (p['mode']!='generate' or p['refs'])):raise ValueError('補強時と画像・編集範囲が異なります。再補強してください。')
                     job['prompt_enhancement']={'id':enhancement['id'],'source_prompt':enhancement['params']['prompt'],'result':enhancement['result'],'model':'Qwen-Image-2.1-PE-I2I' if context is not None else 'Qwen-Image-2.1-PE-T2I'}
-            self.db.execute('INSERT INTO jobs VALUES (?,?,?)',(job['id'],digest,json.dumps(job,ensure_ascii=False)))
-            self.db.commit()
-            self._job_changes.append((uuid.uuid4().hex,job['id']))
+            self.insert_job(job)
             return job
 
     def output_category(self,ident):
@@ -411,6 +505,13 @@ class Store:
         stem=f"atelier_{operation}" if operation else f"atelier_{datetime.now():%Y%m%d_%H%M%S}_{uuid.uuid4().hex[:12]}"
         dest=folder/f'{stem}.{extension}'
         digest=hashlib.sha256(content).hexdigest()[:16]
+        # A Windows rename can make the name visible before a concurrent reader
+        # can open it. Only serialize the compare/publish step, never generation.
+        with self.export_lock:
+            return self._publish_export(dest,content,digest,extension)
+
+    @staticmethod
+    def _publish_export(dest,content,digest,extension):
         candidate=dest
         for attempt in range(100):
             if candidate.exists():
@@ -489,7 +590,9 @@ def mock_request(p, store):
     if p['mode']!='generate':
         # Identity mock: never pretend to have improved the picture.
         return [encode(normalize(store.file(p['target']).read_bytes()))]*p.get('n',1),None,'mock-'+uuid.uuid4().hex
-    image=Image.new('RGB',(p['width'],p['height']),'#e5eeee')
+    rgba_mock=p.get('model')==qwen_cloud.MODEL and p.get('force_rgba')
+    image=Image.new('RGBA' if rgba_mock else 'RGB',(p['width'],p['height']),
+                    (0,0,0,0) if rgba_mock else '#e5eeee')
     draw=ImageDraw.Draw(image)
     for x in range(0,image.width,64): draw.line((x,0,x,image.height),fill='#c7d9d9')
     for y in range(0,image.height,64): draw.line((0,y,image.width,y),fill='#c7d9d9')

@@ -12,6 +12,26 @@ import time
 from pathlib import Path
 
 
+def child_environment(*, gpu=True):
+    """Only OS paths, runtime resources and explicitly supported GPU controls."""
+    allowed = {
+        'SYSTEMROOT', 'WINDIR', 'SYSTEMDRIVE', 'COMSPEC', 'PATH', 'PATHEXT',
+        'TEMP', 'TMP', 'TMPDIR', 'USERPROFILE', 'HOME', 'HOMEDRIVE', 'HOMEPATH',
+        'APPDATA', 'LOCALAPPDATA', 'PROGRAMDATA', 'PROGRAMFILES', 'PROGRAMFILES(X86)',
+        'PROGRAMW6432', 'COMMONPROGRAMFILES', 'NUMBER_OF_PROCESSORS', 'PROCESSOR_ARCHITECTURE',
+        'LANG', 'LC_ALL', 'LC_CTYPE', 'LD_LIBRARY_PATH',
+    }
+    if gpu:
+        allowed.update({
+            'CUDA_PATH', 'CUDA_HOME', 'CUDA_VISIBLE_DEVICES', 'CUDA_DEVICE_ORDER',
+            'CUDA_MODULE_LOADING', 'CUDA_CACHE_PATH', 'NVIDIA_VISIBLE_DEVICES',
+            'PYTORCH_CUDA_ALLOC_CONF', 'PYTORCH_ALLOC_CONF', 'TORCH_HOME',
+            'TORCHINDUCTOR_CACHE_DIR', 'TRITON_CACHE_DIR', 'HF_HOME', 'HF_HUB_CACHE',
+            'OMP_NUM_THREADS', 'MKL_NUM_THREADS', 'KMP_DUPLICATE_LIB_OK',
+        })
+    return {k: v for k, v in os.environ.items() if k.upper() in allowed}
+
+
 def job_name(directory):
     key=os.path.normcase(str(Path(directory).resolve())).encode('utf-8')
     return 'Local\\ImageAtelier-SwinIR-'+hashlib.sha256(key).hexdigest()

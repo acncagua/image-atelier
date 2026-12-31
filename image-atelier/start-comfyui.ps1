@@ -3,7 +3,7 @@ param(
     [int]$Port = 8188
 )
 $ErrorActionPreference = 'Stop'
-$env:PYTHONUTF8 = '1'
+. (Join-Path $PSScriptRoot 'child-process.ps1')
 $comfyPython = Join-Path $PortableRoot 'python_embeded\python.exe'
 $comfyMain = Join-Path $PortableRoot 'ComfyUI\main.py'
 if (!(Test-Path -LiteralPath $comfyPython) -or !(Test-Path -LiteralPath $comfyMain)) {
@@ -17,8 +17,8 @@ try {
     New-Item -ItemType Directory -Path $logDirectory -Force | Out-Null
     Start-Transcript -LiteralPath (Join-Path $logDirectory 'comfy-startup.log') -Append | Out-Null
     $transcribing = $true
-    & $comfyPython -u -s $comfyMain --windows-standalone-build --listen 127.0.0.1 --port $Port --disable-auto-launch
-    if ($LASTEXITCODE -ne 0) { throw "ComfyUI stopped with exit code $LASTEXITCODE. Check the preceding error." }
+    $arguments = '-u -s "' + $comfyMain + '" --windows-standalone-build --listen 127.0.0.1 --port ' + $Port + ' --disable-auto-launch'
+    Start-AtelierChild -Executable $comfyPython -Arguments $arguments -Gpu -WaitForExit
 } finally {
     if ($transcribing) { Stop-Transcript | Out-Null }
     Pop-Location
