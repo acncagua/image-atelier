@@ -6,10 +6,12 @@ Windows向けのローカル画像生成・編集UIです。OpenAI Images API、
 
 | 配布物 | 用途 | 導入手順 |
 | --- | --- | --- |
-| [Image Atelier v0.7.0](https://github.com/acncagua/image-atelier/releases/tag/v0.7.0) | Windowsで画像を生成・編集する本体。ビルド済み画面を同梱 | [IAのREADME](image-atelier/README.md) |
-| [Image Atelier MCP v0.4.0](https://github.com/acncagua/image-atelier/releases/tag/mcp-v0.4.0) | 起動中のIAとChatGPTやローカルMCPクライアントを接続する追加機能 | [MCPのREADME](image-atelier-mcp/README.md) |
+| [Image Atelier v0.7.1](https://github.com/acncagua/image-atelier/releases/tag/v0.7.1) | Windowsで画像を生成・編集する本体。ビルド済み画面を同梱 | [IAのREADME](image-atelier/README.md) |
+| [Image Atelier MCP v0.4.1](https://github.com/acncagua/image-atelier/releases/tag/mcp-v0.4.1) | 起動中のIAとChatGPTやローカルMCPクライアントを接続する追加機能 | [MCPのREADME](image-atelier-mcp/README.md) |
 
 本体だけで画像の生成・編集ができます。MCPも使う場合は両方のWindows用ZIPを同じ場所に展開し、`image-atelier` と `image-atelier-mcp` を並べます。
+
+IA v0.7.1ではジョブ履歴の更新を差分取得に変更し、応答が遅いときも同じジョブの状態を確認できるようにしました。MCP v0.4.1のSkillは参考画像を送れない場合に生成前に確認します。
 
 IA v0.7.0ではGPT Image 2.6の生成設定とアニメーションGIF、Qwen Image 2.1 Turbo、LoRA、プロンプト入力パネルを追加しました。
 
