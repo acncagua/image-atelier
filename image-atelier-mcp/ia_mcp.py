@@ -62,7 +62,7 @@ async def dispatch(ia, name, args, *, web=False):
 
 
 def make_server(ia_port, live, *, web=False, history_dir=None):
-    server = Server("image-atelier-mcp", version="0.4.0", instructions=INSTRUCTIONS)
+    server = Server("image-atelier-mcp", version="0.4.1", instructions=INSTRUCTIONS)
     if history_dir is None:
         history_dir = Path(os.environ.get("PLUGIN_DATA") or ROOT) / ".job-links"
     base = f"http://127.0.0.1:{ia_port}/api/"

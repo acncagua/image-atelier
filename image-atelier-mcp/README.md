@@ -2,9 +2,9 @@
 
 ChatGPT で会話した内容をもとに、Windows 上の Image Atelier（IA）から GPT Image API を呼び出します。生成・編集・再生成は IA のジョブとして記録され、既存の保存先、利用額集計、予算設定が適用されます。対象は個人用の静止画ワークフローです。
 
-## v0.4.0 の導入
+## v0.4 系の導入
 
-1. [Image Atelier 本体 v0.7.0](https://github.com/acncagua/image-atelier/releases/tag/v0.7.0) とMCPのWindows用ZIPを同じ親フォルダーに展開します。`image-atelier` で本体のセットアップを済ませ、`start.cmd` で起動してください。
+1. [Image Atelier 本体 v0.7.1](https://github.com/acncagua/image-atelier/releases/tag/v0.7.1) とMCPのWindows用ZIPを同じ親フォルダーに展開します。`image-atelier` で本体のセットアップを済ませ、`start.cmd` で起動してください。
 2. Python 3.12 と uv を用意し、`image-atelier-mcp` の `setup.cmd` を実行します。
 3. ChatGPT Webで使う場合は [OpenAI公式のtunnel-client](https://github.com/openai/tunnel-client/releases/latest) を入手し、`bin\tunnel-client.exe` に配置します。[Web版の初回登録手順](#web版の初回登録再構築)に進みます。接続用のIDと認証情報は各自のアカウントで用意します。
 
@@ -67,6 +67,10 @@ $env:CONTROL_PLANE_TUNNEL_ID = Read-Host '個人用のトンネルID'
 - 「@Image Atelier 手首だけを直して。修正後に指のつながりと絵全体を確認し、まだ問題があれば追加で1回だけ直して」
 
 [ia-prompt Skill](skills/ia-prompt/SKILL.md) が採用された条件を会話から組み立てます。IA は受け取った `prompt` をそのまま API に渡します。ChatGPT 標準の画像生成が内部で使うプロンプト・設定は取得できません。入力条件をそろえても同一の絵が再現される保証はありません。
+
+### 参考画像を送れない場合
+
+v0.4.1のSkillでは、予定した参考画像を1枚でも生成先に渡せない場合、再添付するか、その画像を使わずに進めるかを生成前に確認します。見た目を文章で補う場合も、今回の依頼について明示的な了承を待ちます。最初から参考画像を使わない依頼はそのまま進めます。この確認はSkillの動作で、MCPを直接呼び出すクライアントには適用されません。
 
 ## ローカルでアップスケールする
 
